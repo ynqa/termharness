@@ -7,6 +7,8 @@ use crate::{
     scenario::ast::{ActionAst, CursorAst, TerminalAst},
 };
 
+pub mod diff;
+
 /// The result of executing a scenario, with a result for each declared step.
 #[derive(Debug)]
 pub struct ScenarioReport {
@@ -82,9 +84,15 @@ pub struct StepReport {
     /// Time spent on actions, settling, and screen comparison. Present for executed steps.
     pub elapsed: Option<Duration>,
     pub outcome: StepOutcome,
+    pub(crate) screen_diff: Option<diff::ScreenDiff>,
 }
 
 impl StepReport {
+    /// Differences from the viewport observation that failed the screen expectation.
+    pub fn screen_diff(&self) -> Option<&diff::ScreenDiff> {
+        self.screen_diff.as_ref()
+    }
+
     /// Return the attempted action that stopped this step, if an action failed.
     pub fn failed_action(&self) -> Option<&ActionReport> {
         match self.outcome {

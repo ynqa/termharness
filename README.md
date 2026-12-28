@@ -47,7 +47,19 @@ dimensions, and attempted actions. Document locations use one-based line
 numbers. Step and action indexes start at zero. A failed assertion or action
 stops the scenario and marks the later steps as skipped. Use
 `execution_error()` and `cleanup_error()` to inspect the original errors.
-Screen expectations compare viewport text.
+Screen expectations compare viewport text exactly, including trailing spaces
+and combining characters.
+
+When a screen expectation fails, use `step.screen_diff()` to inspect the
+differences in the viewport that caused the failure. `first_difference()`
+returns the first differing row and the first changed column when available.
+Each differing row distinguishes changed text from a missing or extra row.
+Cell ranges start at zero and exclude the end column. The corresponding byte
+ranges address the expected and captured row strings. If the text cannot be
+mapped reliably to cells, the row records why its coordinates are unavailable.
+
+To compare expected rows with a standalone `Screen`, pass
+`Screen::snapshot_with_layout()` to `report::diff::ScreenDiff::between`.
 
 ## Syntax
 
