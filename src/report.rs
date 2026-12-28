@@ -5,6 +5,7 @@ use std::{path::PathBuf, time::Duration};
 use crate::{
     error::{Error, Result},
     scenario::ast::{ActionAst, CursorAst, TerminalAst},
+    screen::ScreenLayout,
 };
 
 #[cfg(feature = "cli")]
@@ -12,6 +13,14 @@ pub mod console;
 pub mod diff;
 #[cfg(feature = "cli")]
 pub mod suite;
+pub mod trace;
+
+/// Options for executing a scenario report.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct ReportOptions {
+    /// Collect operation events and sampled viewports when enabled.
+    pub trace: Option<trace::TraceOptions>,
+}
 
 /// The result of executing a scenario, with a result for each declared step.
 #[derive(Debug)]
@@ -24,6 +33,7 @@ pub struct ScenarioReport {
     /// Total elapsed time, including parsing for documents, startup, and cleanup.
     pub elapsed: Duration,
     pub(crate) completion: Completion,
+    pub(crate) trace: Option<trace::ExecutionTrace>,
 }
 
 /// The command, arguments, environment overrides, and terminal settings from the scenario.
@@ -46,6 +56,11 @@ pub enum ScenarioOutcome {
 }
 
 impl ScenarioReport {
+    /// The operation and viewport trace, if requested.
+    pub fn trace(&self) -> Option<&trace::ExecutionTrace> {
+        self.trace.as_ref()
+    }
+
     /// Derive the scenario result. A cleanup error takes precedence over a failed assertion.
     pub fn outcome(&self) -> ScenarioOutcome {
         if self.cleanup_error().is_some() {
@@ -89,9 +104,15 @@ pub struct StepReport {
     pub elapsed: Option<Duration>,
     pub outcome: StepOutcome,
     pub(crate) screen_diff: Option<diff::ScreenDiff>,
+    pub(crate) actual_layout: Option<ScreenLayout>,
 }
 
 impl StepReport {
+    /// The cell layout captured with the step's actual viewport.
+    pub fn actual_layout(&self) -> Option<&ScreenLayout> {
+        self.actual_layout.as_ref()
+    }
+
     /// Differences from the viewport observation that failed the screen expectation.
     pub fn screen_diff(&self) -> Option<&diff::ScreenDiff> {
         self.screen_diff.as_ref()
@@ -191,6 +212,7 @@ mod tests {
             scenario: None,
             steps: Vec::new(),
             elapsed: Duration::ZERO,
+            trace: None,
             completion: Completion {
                 execution: Err(Error::ScreenMismatch {
                     scenario: "scenario".into(),
