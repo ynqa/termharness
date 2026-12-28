@@ -171,10 +171,11 @@ impl Session {
     /// Takes a snapshot of the current viewport, including scrolled-back output.
     /// Each string in the returned vector represents a line on the screen.
     pub fn screen_snapshot(&self) -> Vec<String> {
-        self.screen
-            .lock()
-            .expect("failed to lock screen")
-            .snapshot()
+        self.observe_screen(Screen::snapshot)
+    }
+
+    pub(crate) fn observe_screen<T>(&self, observe: impl FnOnce(&Screen) -> T) -> T {
+        observe(&self.screen.lock().expect("failed to lock screen"))
     }
 
     /// Return all bytes read from the pseudo terminal so far.

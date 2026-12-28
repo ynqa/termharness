@@ -10,9 +10,10 @@ use crate::{
     error::{Error, Result},
     report::{
         ActionReport, Completion, NotRunReason, ScenarioMetadata, ScenarioReport,
-        ScreenObservation, StepFailure, StepOutcome, StepReport,
+        ScreenObservation, StepFailure, StepOutcome, StepReport, diff::ScreenDiff,
     },
     scenario::ast::{ActionAst, InputAst, KeyAst, ScenarioAst, ScrollDirection, StepAst},
+    screen::ScreenSnapshot,
     session::Session,
 };
 
@@ -216,27 +217,31 @@ fn execute_steps(
             ),
         };
         let mut actions = Vec::new();
-        let result = step
-            .actions
-            .iter()
-            .enumerate()
-            .try_for_each(|(action_index, action)| {
-                let action_started = started.map(|_| Instant::now());
-                let result = execute_action(session, action, &scenario.name, &step.label);
-                if let Some(action_started) = action_started {
-                    actions.push(ActionReport {
-                        index: action_index,
-                        source_line: location.map(|location| location.action_lines[action_index]),
-                        elapsed: action_started.elapsed(),
-                        action: action.clone(),
-                    });
-                    if let (ActionAst::Resize(size), Ok(())) = (action, &result) {
-                        terminal = *size;
+        let action_result =
+            step.actions
+                .iter()
+                .enumerate()
+                .try_for_each(|(action_index, action)| {
+                    let action_started = started.map(|_| Instant::now());
+                    let result = execute_action(session, action, &scenario.name, &step.label);
+                    if let Some(action_started) = action_started {
+                        actions.push(ActionReport {
+                            index: action_index,
+                            source_line: location
+                                .map(|location| location.action_lines[action_index]),
+                            elapsed: action_started.elapsed(),
+                            action: action.clone(),
+                        });
+                        if let (ActionAst::Resize(size), Ok(())) = (action, &result) {
+                            terminal = *size;
+                        }
                     }
-                }
-                result
-            })
-            .and_then(|()| verify_screen(session, &scenario.name, step));
+                    result
+                });
+        let (result, screen_diff) = match action_result {
+            Ok(()) => verify_screen(session, &scenario.name, step, started.is_some()),
+            Err(error) => (Err(error), None),
+        };
 
         match output {
             ExecutionOutput::Records(records) => {
@@ -265,6 +270,7 @@ fn execute_steps(
                 report.actions = actions;
                 report.actual = Some(ScreenObservation { terminal, lines });
                 report.elapsed = Some(elapsed);
+                report.screen_diff = screen_diff;
                 steps.push(report);
 
                 if let Some(error) = error {
@@ -294,6 +300,7 @@ fn step_report(
         actual: None,
         elapsed: None,
         outcome,
+        screen_diff: None,
     }
 }
 
@@ -337,32 +344,70 @@ fn execute_action(
     }
 }
 
-fn verify_screen(session: &Session, scenario: &str, step: &StepAst) -> Result<Vec<String>> {
+fn verify_screen(
+    session: &Session,
+    scenario: &str,
+    step: &StepAst,
+    report_diff: bool,
+) -> (Result<Vec<String>>, Option<ScreenDiff>) {
     std::thread::sleep(Duration::from_millis(step.settle_ms));
 
-    let actual = wait_for_screen(
+    let observation = wait_for_screen(
         session,
         &step.expect,
         Duration::from_millis(step.expect_timeout_ms),
+        report_diff,
     );
-    if actual != step.expect {
-        return Err(Error::ScreenMismatch {
+    let (actual, screen_diff) = match observation {
+        ExpectationObservation::Text(actual) => (actual, None),
+        ExpectationObservation::MismatchWithLayout(snapshot) => {
+            let diff = ScreenDiff::between(&step.expect, &snapshot);
+            (snapshot.into_lines(), Some(diff))
+        }
+    };
+    let result = if actual == step.expect {
+        Ok(actual)
+    } else {
+        Err(Error::ScreenMismatch {
             scenario: scenario.to_string(),
             step: step.label.clone(),
             expected: step.expect.clone(),
             actual,
-        });
-    }
+        })
+    };
 
-    Ok(actual)
+    (result, screen_diff)
 }
 
-fn wait_for_screen(session: &Session, expected: &[String], timeout: Duration) -> Vec<String> {
+enum ExpectationObservation {
+    Text(Vec<String>),
+    MismatchWithLayout(ScreenSnapshot),
+}
+
+fn wait_for_screen(
+    session: &Session,
+    expected: &[String],
+    timeout: Duration,
+    report_diff: bool,
+) -> ExpectationObservation {
     let deadline = Instant::now() + timeout;
     loop {
-        let actual = session.screen_snapshot();
-        if actual == expected || Instant::now() >= deadline {
-            return actual;
+        let observation = session.observe_screen(|screen| {
+            let actual = screen.snapshot();
+            if actual == expected {
+                Some(ExpectationObservation::Text(actual))
+            } else if Instant::now() < deadline {
+                None
+            } else if report_diff {
+                Some(ExpectationObservation::MismatchWithLayout(
+                    screen.snapshot_with_layout_from_current_text(actual),
+                ))
+            } else {
+                Some(ExpectationObservation::Text(actual))
+            }
+        });
+        if let Some(observation) = observation {
+            return observation;
         }
         std::thread::sleep(SCREEN_POLL_INTERVAL);
     }

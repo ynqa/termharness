@@ -1,12 +1,19 @@
 use alacritty_terminal::{
     Term,
     event::{Event, EventListener},
-    grid::Scroll,
+    grid::{Dimensions, Scroll},
     index::{Column, Line, Point},
-    term::{Config, cell::Flags, test::TermSize},
+    term::{
+        Config,
+        cell::{Cell, Flags},
+        test::TermSize,
+    },
     vte::ansi::Processor,
 };
-use std::sync::{Arc, Mutex};
+use std::{
+    ops::Range,
+    sync::{Arc, Mutex},
+};
 use unicode_width::UnicodeWidthStr;
 
 use crate::error::{Error, Result};
@@ -47,6 +54,51 @@ pub struct Screen {
     parser: Processor,
     terminal: Term<TerminalResponses>,
     responses: TerminalResponses,
+}
+
+/// The visible viewport text and its layout at a single observation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScreenSnapshot {
+    lines: Vec<String>,
+    cols: usize,
+    spans: Vec<Option<Vec<CellSpan>>>,
+}
+
+/// A span for one rendered base character and its attached zero-width characters.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CellSpan {
+    /// Half-open UTF-8 byte range within the row's string.
+    pub bytes: Range<usize>,
+    /// Half-open terminal column range, including any wide-character continuation.
+    pub columns: Range<usize>,
+}
+
+impl ScreenSnapshot {
+    /// The literal viewport text in row order.
+    pub fn lines(&self) -> &[String] {
+        &self.lines
+    }
+
+    /// The number of visible rows, including scrollback when in view.
+    pub fn rows(&self) -> usize {
+        self.lines.len()
+    }
+
+    /// The number of viewport columns at capture time.
+    pub fn cols(&self) -> usize {
+        self.cols
+    }
+
+    /// Return the spans for a zero-based viewport row.
+    ///
+    /// Returns `None` if the row is absent or its model cells cannot be mapped to the text.
+    pub fn row_spans(&self, row: usize) -> Option<&[CellSpan]> {
+        self.spans.get(row)?.as_deref()
+    }
+
+    pub(crate) fn into_lines(self) -> Vec<String> {
+        self.lines
+    }
 }
 
 impl Screen {
@@ -160,6 +212,32 @@ impl Screen {
         lines
     }
 
+    /// Capture the visible text with its model-backed cell layout.
+    ///
+    /// The text matches [`Screen::snapshot`]. Rows are indexed from the top of
+    /// the viewport, including when it displays scrollback.
+    pub fn snapshot_with_layout(&self) -> ScreenSnapshot {
+        self.snapshot_with_layout_from_current_text(self.snapshot())
+    }
+
+    pub(crate) fn snapshot_with_layout_from_current_text(
+        &self,
+        lines: Vec<String>,
+    ) -> ScreenSnapshot {
+        let grid = self.terminal.grid();
+        let top = -(grid.display_offset() as i32);
+        let spans = lines
+            .iter()
+            .enumerate()
+            .map(|(row, text)| layout_row(&grid[Line(top + row as i32)][..], text.len()))
+            .collect();
+        ScreenSnapshot {
+            lines,
+            cols: grid.columns(),
+            spans,
+        }
+    }
+
     /// Create a snapshot of the current screen content resized to the given dimensions.
     pub fn snapshot_with_size(&self, rows: usize, cols: usize) -> Result<Vec<String>> {
         let mut lines = self.snapshot();
@@ -169,6 +247,42 @@ impl Screen {
             .map(|line| pad_to_cols(cols, &line))
             .collect()
     }
+}
+
+fn layout_row(cells: &[Cell], text_len: usize) -> Option<Vec<CellSpan>> {
+    let mut spans = Vec::with_capacity(cells.len());
+    let mut col = 0;
+    let mut byte = 0;
+    while let Some(cell) = cells.get(col) {
+        if cell.flags.contains(Flags::WIDE_CHAR_SPACER) {
+            return None;
+        }
+        let mut end_col = col + 1;
+        if cell.flags.contains(Flags::WIDE_CHAR) {
+            let continuation = cells.get(end_col)?;
+            if !continuation.flags.contains(Flags::WIDE_CHAR_SPACER)
+                || continuation.flags.contains(Flags::WIDE_CHAR)
+            {
+                return None;
+            }
+            end_col += 1;
+        }
+        let end_byte = byte
+            + cell.c.len_utf8()
+            + cell
+                .zerowidth()
+                .unwrap_or_default()
+                .iter()
+                .map(|ch| ch.len_utf8())
+                .sum::<usize>();
+        spans.push(CellSpan {
+            bytes: byte..end_byte,
+            columns: col..end_col,
+        });
+        col = end_col;
+        byte = end_byte;
+    }
+    (byte == text_len).then_some(spans)
 }
 
 #[cfg(test)]
