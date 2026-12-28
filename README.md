@@ -25,6 +25,33 @@ Expect:
   r01 |hello···|
 ```
 
+## Command-line runner
+
+Install the optional CLI from this checkout and pass it a scenario file or directory.
+
+```sh
+cargo install --path . --locked --features cli
+termharness run typing.th
+termharness run scenarios/ --filter typing --color never
+```
+
+The runner searches directories recursively for `.th` files, skips symlinked
+directories, and runs matching paths sequentially in sorted order. An explicitly
+named file can use any extension. Each canonical file path runs once.
+`--filter` matches a case-sensitive substring of the source path.
+
+The CLI launches the program named by `Command` with its `Arg` values and uses
+the working directory from which you ran `termharness`. Shell or Cargo commands
+run only when explicitly requested by the scenario. Use an executable name on
+`PATH` or a path to a built executable.
+
+The console shows each case and step verdict, source locations, and expected
+and observed rows for screen mismatches. `--color auto` colors verdicts on an
+interactive terminal. Use `always` or `never` to override that behavior.
+Exit status is `0` when every case passes, `1` for a verification failure, and
+`2` for any CLI, load, parse, or execution error, including an empty selection.
+An error takes precedence if another case fails verification.
+
 ## Execution reports
 
 Use `scenario::run_document_report` to keep step results when a scenario fails.

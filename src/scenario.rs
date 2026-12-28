@@ -70,13 +70,13 @@ pub fn run_document(document: &str) -> Result<Run> {
 /// Execute a parsed scenario and verify every expected screen snapshot.
 pub fn run_ast(scenario: &ScenarioAst) -> Result<Run> {
     let mut records = Vec::new();
-    execute(scenario, ExecutionOutput::Records(&mut records)).into_legacy_result()?;
+    execute(scenario, ExecutionOutput::Records(&mut records), None).into_legacy_result()?;
     Ok(Run { records })
 }
 
 /// Parse and execute a scenario document, retaining step results and errors.
 pub fn run_document_report(document: &str) -> ScenarioReport {
-    run_document_report_from_source(document, None)
+    run_document_report_from_source(document, None, ReportOptions::default())
 }
 
 /// Execute the supplied document and attach its source path to the report.
@@ -86,19 +86,58 @@ pub fn run_document_report_with_source(
     document: &str,
     source_path: impl AsRef<Path>,
 ) -> ScenarioReport {
-    run_document_report_from_source(document, Some(source_path.as_ref()))
+    run_document_report_from_source(
+        document,
+        Some(source_path.as_ref()),
+        ReportOptions::default(),
+    )
 }
 
 /// Execute a parsed scenario and report its step results and errors.
 pub fn run_ast_report(scenario: &ScenarioAst) -> ScenarioReport {
-    execute_report(scenario, None, None, Instant::now())
+    execute_report(
+        scenario,
+        None,
+        None,
+        Instant::now(),
+        ReportOptions::default(),
+    )
 }
 
-fn run_document_report_from_source(document: &str, source_path: Option<&Path>) -> ScenarioReport {
+#[cfg(feature = "cli")]
+pub(crate) fn run_document_report_for_cli(
+    document: &str,
+    source_path: &Path,
+    working_dir: &Path,
+    step_started: &mut dyn FnMut(usize, &str),
+) -> ScenarioReport {
+    run_document_report_from_source(
+        document,
+        Some(source_path),
+        ReportOptions {
+            working_dir: Some(working_dir),
+            step_started: Some(step_started),
+        },
+    )
+}
+
+type StepStartedCallback<'a> = &'a mut dyn FnMut(usize, &str);
+
+#[derive(Default)]
+struct ReportOptions<'a> {
+    working_dir: Option<&'a Path>,
+    step_started: Option<StepStartedCallback<'a>>,
+}
+
+fn run_document_report_from_source(
+    document: &str,
+    source_path: Option<&Path>,
+    options: ReportOptions<'_>,
+) -> ScenarioReport {
     let started = Instant::now();
     match parser::parse_with_locations(document) {
         Ok((scenario, locations)) => {
-            execute_report(&scenario, source_path, Some(&locations), started)
+            execute_report(&scenario, source_path, Some(&locations), started, options)
         }
         Err(error) => ScenarioReport {
             source_path: source_path.map(Path::to_path_buf),
@@ -118,6 +157,7 @@ fn execute_report(
     source_path: Option<&Path>,
     locations: Option<&[StepLocation]>,
     started: Instant,
+    options: ReportOptions<'_>,
 ) -> ScenarioReport {
     let mut steps = Vec::with_capacity(scenario.steps.len());
     let completion = execute(
@@ -125,7 +165,9 @@ fn execute_report(
         ExecutionOutput::Report {
             steps: &mut steps,
             locations,
+            step_started: options.step_started,
         },
+        options.working_dir,
     );
     ScenarioReport {
         source_path: source_path.map(Path::to_path_buf),
@@ -143,17 +185,21 @@ fn execute_report(
     }
 }
 
-enum ExecutionOutput<'a> {
+enum ExecutionOutput<'a, 'progress> {
     Records(&'a mut Vec<Record>),
     Report {
         steps: &'a mut Vec<StepReport>,
         locations: Option<&'a [StepLocation]>,
+        step_started: Option<StepStartedCallback<'progress>>,
     },
 }
 
-impl ExecutionOutput<'_> {
+impl ExecutionOutput<'_, '_> {
     fn skip_remaining(&mut self, scenario: &ScenarioAst, reason: NotRunReason) {
-        if let Self::Report { steps, locations } = self {
+        if let Self::Report {
+            steps, locations, ..
+        } = self
+        {
             let first_skipped = steps.len();
             steps.extend(scenario.steps.iter().enumerate().skip(first_skipped).map(
                 |(index, step)| {
@@ -169,8 +215,8 @@ impl ExecutionOutput<'_> {
     }
 }
 
-fn start_session(scenario: &ScenarioAst) -> Result<Session> {
-    let command = scenario_command(scenario)?;
+fn start_session(scenario: &ScenarioAst, working_dir: Option<&Path>) -> Result<Session> {
+    let command = scenario_command(scenario, working_dir)?;
     Session::spawn(
         command,
         scenario.terminal.rows,
@@ -180,8 +226,12 @@ fn start_session(scenario: &ScenarioAst) -> Result<Session> {
     )
 }
 
-fn execute(scenario: &ScenarioAst, mut output: ExecutionOutput<'_>) -> Completion {
-    let mut session = match start_session(scenario) {
+fn execute(
+    scenario: &ScenarioAst,
+    mut output: ExecutionOutput<'_, '_>,
+    working_dir: Option<&Path>,
+) -> Completion {
+    let mut session = match start_session(scenario, working_dir) {
         Ok(session) => session,
         Err(error) => {
             output.skip_remaining(scenario, NotRunReason::StartupError);
@@ -204,17 +254,26 @@ fn execute(scenario: &ScenarioAst, mut output: ExecutionOutput<'_>) -> Completio
 fn execute_steps(
     scenario: &ScenarioAst,
     session: &mut Session,
-    output: &mut ExecutionOutput<'_>,
+    output: &mut ExecutionOutput<'_, '_>,
 ) -> Result<()> {
     let mut terminal = scenario.terminal;
 
     for (index, step) in scenario.steps.iter().enumerate() {
         let (started, location) = match output {
             ExecutionOutput::Records(_) => (None, None),
-            ExecutionOutput::Report { locations, .. } => (
-                Some(Instant::now()),
-                locations.map(|locations| &locations[index]),
-            ),
+            ExecutionOutput::Report {
+                locations,
+                step_started,
+                ..
+            } => {
+                if let Some(notify) = step_started {
+                    notify(index, &step.label);
+                }
+                (
+                    Some(Instant::now()),
+                    locations.map(|locations| &locations[index]),
+                )
+            }
         };
         let mut actions = Vec::new();
         let action_result =
@@ -472,15 +531,18 @@ fn wait_for_frontend_line_starts_with(
     }
 }
 
-fn scenario_command(scenario: &ScenarioAst) -> Result<CommandBuilder> {
+fn scenario_command(scenario: &ScenarioAst, working_dir: Option<&Path>) -> Result<CommandBuilder> {
     let command = &scenario.command;
-    let program = if command.starts_with("CARGO_BIN_EXE_") {
+    let program = if working_dir.is_none() && command.starts_with("CARGO_BIN_EXE_") {
         resolve_cargo_binary(command)?
     } else {
         command.as_str().into()
     };
 
     let mut builder = CommandBuilder::new(program);
+    if let Some(path) = working_dir {
+        builder.cwd(path);
+    }
     for arg in &scenario.args {
         builder.arg(arg);
     }
