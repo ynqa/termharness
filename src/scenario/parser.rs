@@ -24,6 +24,20 @@ pub fn parse(input: &str) -> crate::error::Result<ScenarioAst> {
     Parser::new(input).parse()
 }
 
+pub(super) struct StepLocation {
+    pub(super) step_line: usize,
+    pub(super) action_lines: Vec<usize>,
+    pub(super) expect_line: usize,
+}
+
+pub(super) fn parse_with_locations(
+    input: &str,
+) -> crate::error::Result<(ScenarioAst, Vec<StepLocation>)> {
+    let mut locations = Vec::new();
+    let scenario = Parser::new(input).parse_scenario(Some(&mut locations))?;
+    Ok((scenario, locations))
+}
+
 pub struct Parser<'a> {
     lines: Peekable<std::iter::Enumerate<Lines<'a>>>,
     current_line: usize,
@@ -38,10 +52,10 @@ impl<'a> Parser<'a> {
     }
 
     pub fn parse(mut self) -> crate::error::Result<ScenarioAst> {
-        self.parse_scenario().map_err(crate::error::Error::from)
+        self.parse_scenario(None).map_err(crate::error::Error::from)
     }
 
-    fn parse_scenario(&mut self) -> Result<ScenarioAst> {
+    fn parse_scenario(&mut self, locations: Option<&mut Vec<StepLocation>>) -> Result<ScenarioAst> {
         let name = self.parse_named_string("Scenario")?;
         let command = self.parse_named_string("Command")?;
         let mut args = Vec::new();
@@ -66,7 +80,7 @@ impl<'a> Parser<'a> {
                 col: 1,
             }
         };
-        let steps = self.parse_steps(terminal)?;
+        let steps = self.parse_steps(terminal, locations)?;
 
         Ok(ScenarioAst {
             name,
@@ -209,7 +223,11 @@ impl<'a> Parser<'a> {
         Ok(CursorAst { row, col })
     }
 
-    fn parse_steps(&mut self, mut terminal: TerminalAst) -> Result<Vec<StepAst>> {
+    fn parse_steps(
+        &mut self,
+        mut terminal: TerminalAst,
+        mut locations: Option<&mut Vec<StepLocation>>,
+    ) -> Result<Vec<StepAst>> {
         let mut steps = Vec::new();
 
         loop {
@@ -219,9 +237,19 @@ impl<'a> Parser<'a> {
             }
 
             let label = self.parse_named_string("Step")?;
-            let actions = self.parse_actions(&mut terminal)?;
+            let step_line = self.current_line;
+            let mut action_lines = locations.as_ref().map(|_| Vec::new());
+            let actions = self.parse_actions(&mut terminal, action_lines.as_mut())?;
             let settle_ms = self.parse_settle()?;
-            let (expect_timeout_ms, expect) = self.parse_expect(terminal)?;
+            let (expect_line, expect_timeout_ms, expect) = self.parse_expect(terminal)?;
+
+            if let (Some(locations), Some(action_lines)) = (&mut locations, action_lines) {
+                locations.push(StepLocation {
+                    step_line,
+                    action_lines,
+                    expect_line,
+                });
+            }
 
             steps.push(StepAst {
                 label,
@@ -235,7 +263,11 @@ impl<'a> Parser<'a> {
         Ok(steps)
     }
 
-    fn parse_actions(&mut self, terminal: &mut TerminalAst) -> Result<Vec<ActionAst>> {
+    fn parse_actions(
+        &mut self,
+        terminal: &mut TerminalAst,
+        mut action_lines: Option<&mut Vec<usize>>,
+    ) -> Result<Vec<ActionAst>> {
         let mut actions = Vec::new();
 
         loop {
@@ -256,6 +288,9 @@ impl<'a> Parser<'a> {
                 _ => break,
             };
             actions.push(action);
+            if let Some(lines) = &mut action_lines {
+                lines.push(self.current_line);
+            }
         }
 
         Ok(actions)
@@ -457,8 +492,9 @@ impl<'a> Parser<'a> {
             .map_err(|_| self.error_at_current_line("expected settle duration to be an integer"))
     }
 
-    fn parse_expect(&mut self, terminal: TerminalAst) -> Result<(u64, Vec<String>)> {
+    fn parse_expect(&mut self, terminal: TerminalAst) -> Result<(usize, u64, Vec<String>)> {
         let line = self.next_line()?;
+        let expect_line = self.current_line;
         let timeout_ms = if line == "Expect:" {
             DEFAULT_EXPECT_TIMEOUT_MS
         } else {
@@ -504,7 +540,7 @@ impl<'a> Parser<'a> {
             expected.push(content.replace('·', " "));
         }
 
-        Ok((timeout_ms, expected))
+        Ok((expect_line, timeout_ms, expected))
     }
 
     fn peek_line(&mut self) -> Option<&'a str> {
@@ -619,7 +655,7 @@ mod tests {
                 Expect:
                   r00 |·|
             "#})
-            .parse_scenario()
+            .parse_scenario(None)
             .unwrap();
             assert_eq!(
                 scenario.steps[0].actions,
@@ -647,7 +683,7 @@ mod tests {
                 Expect:
                   r00 |·|
             "#})
-            .parse_scenario()
+            .parse_scenario(None)
             .unwrap_err();
             assert!(matches!(error, Error::Parse { line: 6, .. }));
         }
@@ -708,7 +744,7 @@ mod tests {
 
             assert_eq!(
                 Parser::new(input)
-                    .parse_scenario()
+                    .parse_scenario(None)
                     .expect("header should parse successfully"),
                 ScenarioAst {
                     name: "mid_buffer_insert_wrap".to_string(),
@@ -760,7 +796,7 @@ mod tests {
             "#};
 
             let scenario = Parser::new(input)
-                .parse_scenario()
+                .parse_scenario(None)
                 .expect("scenario should parse");
 
             assert_eq!(scenario.steps.len(), 4);
@@ -806,7 +842,7 @@ mod tests {
             "#};
 
             let scenario = Parser::new(input)
-                .parse_scenario()
+                .parse_scenario(None)
                 .expect("action sequence should parse");
             let step = &scenario.steps[0];
 
@@ -835,7 +871,7 @@ mod tests {
         fn parses_mid_buffer_insert_wrap_example() {
             let scenario =
                 Parser::new(include_str!("../../examples/mid_buffer_insert_wrap.zsh.th"))
-                    .parse_scenario()
+                    .parse_scenario(None)
                     .expect("example scenario should parse");
 
             assert_eq!(scenario.name, "mid_buffer_insert_wrap");
