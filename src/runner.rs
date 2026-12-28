@@ -7,7 +7,10 @@ use std::{
 };
 
 use crate::{
-    report::suite::{CaseReport, SuiteError, SuiteReport},
+    report::{
+        ReportOptions,
+        suite::{CaseReport, SuiteError, SuiteReport},
+    },
     scenario,
 };
 
@@ -28,6 +31,23 @@ pub struct StepStarted<'a> {
 pub fn run(
     paths: &[PathBuf],
     filter: Option<&str>,
+    step_started: impl FnMut(StepStarted<'_>),
+) -> SuiteReport {
+    run_with_options(
+        paths,
+        filter,
+        ReportOptions {
+            trace: Some(Default::default()),
+        },
+        step_started,
+    )
+}
+
+/// Run scenarios with the given report collection options and a step progress callback.
+pub fn run_with_options(
+    paths: &[PathBuf],
+    filter: Option<&str>,
+    options: ReportOptions,
     mut step_started: impl FnMut(StepStarted<'_>),
 ) -> SuiteReport {
     let working_dir = match env::current_dir() {
@@ -54,6 +74,7 @@ pub fn run(
                 &document,
                 &path,
                 &working_dir,
+                options,
                 &mut |index, label| {
                     step_started(StepStarted {
                         source: &path,

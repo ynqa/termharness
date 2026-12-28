@@ -11,6 +11,7 @@ use alacritty_terminal::{
     vte::ansi::Processor,
 };
 use std::{
+    mem::size_of,
     ops::Range,
     sync::{Arc, Mutex},
 };
@@ -54,6 +55,7 @@ pub struct Screen {
     parser: Processor,
     terminal: Term<TerminalResponses>,
     responses: TerminalResponses,
+    revision: u64,
 }
 
 /// The visible viewport text and its layout at a single observation.
@@ -71,6 +73,58 @@ pub struct CellSpan {
     pub bytes: Range<usize>,
     /// Half-open terminal column range, including any wide-character continuation.
     pub columns: Range<usize>,
+}
+
+/// Compact model-backed mapping from viewport text bytes to terminal columns.
+#[derive(Debug, PartialEq, Eq)]
+pub struct ScreenLayout {
+    cols: usize,
+    rows: Box<[Option<Box<[CellSpan]>>]>,
+}
+
+impl ScreenLayout {
+    /// The number of viewport columns at capture time.
+    pub fn cols(&self) -> usize {
+        self.cols
+    }
+
+    /// Return model spans in column order for a zero-based viewport row.
+    ///
+    /// Returns `None` if the row is absent or its cells cannot be mapped to the text.
+    pub fn row_spans(&self, row: usize) -> Option<impl Iterator<Item = CellSpan> + '_> {
+        let mut exceptions = self.rows.get(row)?.as_ref()?.iter().peekable();
+        let mut col = 0;
+        let mut byte = 0;
+        Some(std::iter::from_fn(move || {
+            if col >= self.cols {
+                return None;
+            }
+            let span = if exceptions
+                .peek()
+                .is_some_and(|span| span.columns.start == col)
+            {
+                exceptions.next().expect("peeked span").clone()
+            } else {
+                CellSpan {
+                    bytes: byte..byte + 1,
+                    columns: col..col + 1,
+                }
+            };
+            col = span.columns.end;
+            byte = span.bytes.end;
+            Some(span)
+        }))
+    }
+
+    pub(crate) fn owned_bytes(&self) -> usize {
+        size_of::<Option<Box<[CellSpan]>>>() * self.rows.len()
+            + self
+                .rows
+                .iter()
+                .flatten()
+                .map(|row| size_of_val(&**row))
+                .sum::<usize>()
+    }
 }
 
 impl ScreenSnapshot {
@@ -95,10 +149,6 @@ impl ScreenSnapshot {
     pub fn row_spans(&self, row: usize) -> Option<&[CellSpan]> {
         self.spans.get(row)?.as_deref()
     }
-
-    pub(crate) fn into_lines(self) -> Vec<String> {
-        self.lines
-    }
 }
 
 impl Screen {
@@ -110,6 +160,7 @@ impl Screen {
             parser: Processor::new(),
             terminal: Term::new(Config::default(), &size, responses.clone()),
             responses,
+            revision: 0,
         }
     }
 
@@ -128,6 +179,7 @@ impl Screen {
     /// Capture replies at the point each query is parsed, before later output moves the cursor.
     pub(crate) fn process_with_responses(&mut self, bytes: &[u8]) -> Vec<u8> {
         self.parser.advance(&mut self.terminal, bytes);
+        self.revision = self.revision.wrapping_add(1);
         std::mem::take(
             &mut *self
                 .responses
@@ -156,6 +208,7 @@ impl Screen {
     pub fn resize(&mut self, rows: usize, cols: usize) {
         let size = TermSize::new(cols, rows);
         self.terminal.resize(size);
+        self.revision = self.revision.wrapping_add(1);
     }
 
     /// Move the viewport toward older output, clamping at the oldest retained line.
@@ -163,6 +216,7 @@ impl Screen {
     pub fn scroll_up(&mut self, lines: u16) {
         self.terminal
             .scroll_display(Scroll::Delta(i32::from(lines)));
+        self.revision = self.revision.wrapping_add(1);
     }
 
     /// Move the viewport toward live output, clamping at the live screen.
@@ -170,6 +224,7 @@ impl Screen {
     pub fn scroll_down(&mut self, lines: u16) {
         self.terminal
             .scroll_display(Scroll::Delta(-i32::from(lines)));
+        self.revision = self.revision.wrapping_add(1);
     }
 
     /// Create a snapshot of the current visible screen content, including scrollback
@@ -238,6 +293,32 @@ impl Screen {
         }
     }
 
+    pub(crate) fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    pub(crate) fn layout_from_current_text(&self, lines: &[String]) -> ScreenLayout {
+        let grid = self.terminal.grid();
+        let top = -(grid.display_offset() as i32);
+        let rows = lines
+            .iter()
+            .enumerate()
+            .map(|(row, text)| {
+                let mut exceptions = Vec::new();
+                visit_row_spans(&grid[Line(top + row as i32)][..], text.len(), |span| {
+                    if span.bytes.len() != 1 || span.columns.len() != 1 {
+                        exceptions.push(span);
+                    }
+                })?;
+                Some(exceptions.into_boxed_slice())
+            })
+            .collect();
+        ScreenLayout {
+            cols: grid.columns(),
+            rows,
+        }
+    }
+
     /// Create a snapshot of the current screen content resized to the given dimensions.
     pub fn snapshot_with_size(&self, rows: usize, cols: usize) -> Result<Vec<String>> {
         let mut lines = self.snapshot();
@@ -251,6 +332,11 @@ impl Screen {
 
 fn layout_row(cells: &[Cell], text_len: usize) -> Option<Vec<CellSpan>> {
     let mut spans = Vec::with_capacity(cells.len());
+    visit_row_spans(cells, text_len, |span| spans.push(span))?;
+    Some(spans)
+}
+
+fn visit_row_spans(cells: &[Cell], text_len: usize, mut visit: impl FnMut(CellSpan)) -> Option<()> {
     let mut col = 0;
     let mut byte = 0;
     while let Some(cell) = cells.get(col) {
@@ -275,14 +361,14 @@ fn layout_row(cells: &[Cell], text_len: usize) -> Option<Vec<CellSpan>> {
                 .iter()
                 .map(|ch| ch.len_utf8())
                 .sum::<usize>();
-        spans.push(CellSpan {
+        visit(CellSpan {
             bytes: byte..end_byte,
             columns: col..end_col,
         });
         col = end_col;
         byte = end_byte;
     }
-    (byte == text_len).then_some(spans)
+    (byte == text_len).then_some(())
 }
 
 #[cfg(test)]

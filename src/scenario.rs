@@ -9,11 +9,18 @@ use portable_pty::CommandBuilder;
 use crate::{
     error::{Error, Result},
     report::{
-        ActionReport, Completion, NotRunReason, ScenarioMetadata, ScenarioReport,
-        ScreenObservation, StepFailure, StepOutcome, StepReport, diff::ScreenDiff,
+        ActionReport, Completion, NotRunReason, ReportOptions, ScenarioMetadata, ScenarioReport,
+        ScreenObservation, StepFailure, StepOutcome, StepReport,
+        diff::ScreenDiff,
+        trace::{
+            ActionOutcome, ExecutionTrace, TraceEventKind, TraceRecorder, TraceStep, WaitKind,
+            WaitOutcome,
+        },
     },
-    scenario::ast::{ActionAst, InputAst, KeyAst, ScenarioAst, ScrollDirection, StepAst},
-    screen::ScreenSnapshot,
+    scenario::ast::{
+        ActionAst, InputAst, KeyAst, ScenarioAst, ScrollDirection, StepAst, TerminalAst,
+    },
+    screen::ScreenLayout,
     session::Session,
 };
 
@@ -26,8 +33,8 @@ pub mod parser;
 pub type ActionResult = std::result::Result<(), Box<dyn std::error::Error + Send + Sync>>;
 pub type Action = Arc<dyn Fn(&mut Session) -> ActionResult + Send + Sync>;
 
-const SCREEN_POLL_INTERVAL: Duration = Duration::from_millis(10);
-const OUTPUT_POLL_INTERVAL: Duration = Duration::from_millis(1);
+const SCREEN_POLL_INTERVAL: Duration = ExecutionTrace::SCREEN_SAMPLE_INTERVAL;
+const OUTPUT_POLL_INTERVAL: Duration = ExecutionTrace::WAIT_SAMPLE_INTERVAL;
 const OUTPUT_ERROR_TAIL_BYTES: usize = 500;
 
 /// Represent a test scenario consisting of multiple steps,
@@ -76,7 +83,12 @@ pub fn run_ast(scenario: &ScenarioAst) -> Result<Run> {
 
 /// Parse and execute a scenario document, retaining step results and errors.
 pub fn run_document_report(document: &str) -> ScenarioReport {
-    run_document_report_from_source(document, None, ReportOptions::default())
+    run_document_report_with_options(document, ReportOptions::default())
+}
+
+/// Parse and execute a scenario document with the selected report options.
+pub fn run_document_report_with_options(document: &str, options: ReportOptions) -> ScenarioReport {
+    run_document_report_from_source(document, None, options, ReportExecution::default())
 }
 
 /// Execute the supplied document and attach its source path to the report.
@@ -86,21 +98,40 @@ pub fn run_document_report_with_source(
     document: &str,
     source_path: impl AsRef<Path>,
 ) -> ScenarioReport {
+    run_document_report_with_source_and_options(document, source_path, ReportOptions::default())
+}
+
+/// Execute the supplied document with a source path and report options.
+pub fn run_document_report_with_source_and_options(
+    document: &str,
+    source_path: impl AsRef<Path>,
+    options: ReportOptions,
+) -> ScenarioReport {
     run_document_report_from_source(
         document,
         Some(source_path.as_ref()),
-        ReportOptions::default(),
+        options,
+        ReportExecution::default(),
     )
 }
 
 /// Execute a parsed scenario and report its step results and errors.
 pub fn run_ast_report(scenario: &ScenarioAst) -> ScenarioReport {
+    run_ast_report_with_options(scenario, ReportOptions::default())
+}
+
+/// Execute a parsed scenario with the selected report options.
+pub fn run_ast_report_with_options(
+    scenario: &ScenarioAst,
+    options: ReportOptions,
+) -> ScenarioReport {
     execute_report(
         scenario,
         None,
         None,
         Instant::now(),
-        ReportOptions::default(),
+        options,
+        ReportExecution::default(),
     )
 }
 
@@ -109,12 +140,14 @@ pub(crate) fn run_document_report_for_cli(
     document: &str,
     source_path: &Path,
     working_dir: &Path,
+    options: ReportOptions,
     step_started: &mut dyn FnMut(usize, &str),
 ) -> ScenarioReport {
     run_document_report_from_source(
         document,
         Some(source_path),
-        ReportOptions {
+        options,
+        ReportExecution {
             working_dir: Some(working_dir),
             step_started: Some(step_started),
         },
@@ -124,7 +157,7 @@ pub(crate) fn run_document_report_for_cli(
 type StepStartedCallback<'a> = &'a mut dyn FnMut(usize, &str);
 
 #[derive(Default)]
-struct ReportOptions<'a> {
+struct ReportExecution<'a> {
     working_dir: Option<&'a Path>,
     step_started: Option<StepStartedCallback<'a>>,
 }
@@ -132,18 +165,27 @@ struct ReportOptions<'a> {
 fn run_document_report_from_source(
     document: &str,
     source_path: Option<&Path>,
-    options: ReportOptions<'_>,
+    options: ReportOptions,
+    execution: ReportExecution<'_>,
 ) -> ScenarioReport {
     let started = Instant::now();
     match parser::parse_with_locations(document) {
-        Ok((scenario, locations)) => {
-            execute_report(&scenario, source_path, Some(&locations), started, options)
-        }
+        Ok((scenario, locations)) => execute_report(
+            &scenario,
+            source_path,
+            Some(&locations),
+            started,
+            options,
+            execution,
+        ),
         Err(error) => ScenarioReport {
             source_path: source_path.map(Path::to_path_buf),
             scenario: None,
             steps: Vec::new(),
             elapsed: started.elapsed(),
+            trace: options
+                .trace
+                .map(|options| TraceRecorder::new(started, options).finish()),
             completion: Completion {
                 execution: Err(error),
                 cleanup: Ok(()),
@@ -157,17 +199,22 @@ fn execute_report(
     source_path: Option<&Path>,
     locations: Option<&[StepLocation]>,
     started: Instant,
-    options: ReportOptions<'_>,
+    options: ReportOptions,
+    execution: ReportExecution<'_>,
 ) -> ScenarioReport {
+    let mut trace = options
+        .trace
+        .map(|options| TraceRecorder::new(started, options));
     let mut steps = Vec::with_capacity(scenario.steps.len());
     let completion = execute(
         scenario,
         ExecutionOutput::Report {
             steps: &mut steps,
             locations,
-            step_started: options.step_started,
+            step_started: execution.step_started,
+            trace: trace.as_mut(),
         },
-        options.working_dir,
+        execution.working_dir,
     );
     ScenarioReport {
         source_path: source_path.map(Path::to_path_buf),
@@ -182,6 +229,7 @@ fn execute_report(
         steps,
         elapsed: started.elapsed(),
         completion,
+        trace: trace.map(TraceRecorder::finish),
     }
 }
 
@@ -191,6 +239,7 @@ enum ExecutionOutput<'a, 'progress> {
         steps: &'a mut Vec<StepReport>,
         locations: Option<&'a [StepLocation]>,
         step_started: Option<StepStartedCallback<'progress>>,
+        trace: Option<&'a mut TraceRecorder>,
     },
 }
 
@@ -256,15 +305,14 @@ fn execute_steps(
     session: &mut Session,
     output: &mut ExecutionOutput<'_, '_>,
 ) -> Result<()> {
-    let mut terminal = scenario.terminal;
-
     for (index, step) in scenario.steps.iter().enumerate() {
-        let (started, location) = match output {
-            ExecutionOutput::Records(_) => (None, None),
+        let (started, location, mut trace) = match output {
+            ExecutionOutput::Records(_) => (None, None, None),
             ExecutionOutput::Report {
+                steps,
                 locations,
                 step_started,
-                ..
+                trace,
             } => {
                 if let Some(notify) = step_started {
                     notify(index, &step.label);
@@ -272,17 +320,38 @@ fn execute_steps(
                 (
                     Some(Instant::now()),
                     locations.map(|locations| &locations[index]),
+                    trace
+                        .as_deref_mut()
+                        .map(|trace| trace.step(index, steps.last())),
                 )
             }
         };
+        if let Some(trace) = trace.as_mut() {
+            trace.event(TraceEventKind::StepStarted);
+            session.observe_screen(|screen| trace.sample(screen, None));
+        }
+
         let mut actions = Vec::new();
+        let mut layout = None;
         let action_result =
             step.actions
                 .iter()
                 .enumerate()
                 .try_for_each(|(action_index, action)| {
                     let action_started = started.map(|_| Instant::now());
-                    let result = execute_action(session, action, &scenario.name, &step.label);
+                    if let Some(trace) = trace.as_mut() {
+                        trace.action = Some(action_index);
+                        trace.event(TraceEventKind::ActionAttempted);
+                    }
+                    let result = execute_action(
+                        session,
+                        action,
+                        &scenario.name,
+                        &step.label,
+                        trace.as_mut(),
+                        started.is_some(),
+                        &mut layout,
+                    );
                     if let Some(action_started) = action_started {
                         actions.push(ActionReport {
                             index: action_index,
@@ -291,52 +360,91 @@ fn execute_steps(
                             elapsed: action_started.elapsed(),
                             action: action.clone(),
                         });
-                        if let (ActionAst::Resize(size), Ok(())) = (action, &result) {
-                            terminal = *size;
+                    }
+                    if let Some(trace) = trace.as_mut() {
+                        let outcome = match (&result, action) {
+                            (Err(_), _) => ActionOutcome::Error,
+                            (Ok(()), ActionAst::Input(_) | ActionAst::Paste(_)) => {
+                                ActionOutcome::InputWritten
+                            }
+                            (Ok(()), _) => ActionOutcome::Applied,
+                        };
+                        trace.event(TraceEventKind::ActionFinished(outcome));
+                        if result.is_ok() {
+                            session.observe_screen(|screen| trace.sample(screen, None));
+                            trace.action = None;
                         }
                     }
                     result
                 });
-        let (result, screen_diff) = match action_result {
-            Ok(()) => verify_screen(session, &scenario.name, step, started.is_some()),
-            Err(error) => (Err(error), None),
+
+        let result = match action_result {
+            Ok(()) => verify_screen(
+                session,
+                &scenario.name,
+                step,
+                started.is_some(),
+                &mut layout,
+                trace.as_mut(),
+            ),
+            Err(error) => Err(error),
         };
 
-        match output {
-            ExecutionOutput::Records(records) => {
-                let screen = result?;
-                records.push(Record {
-                    label: step.label.clone(),
-                    screen,
-                });
-            }
-            ExecutionOutput::Report { steps, .. } => {
-                let (lines, outcome, error) = match result {
-                    Ok(lines) => (lines, StepOutcome::Passed, None),
-                    Err(error) => {
-                        let lines = match &error {
-                            Error::ScreenMismatch { actual, .. }
-                            | Error::FrontendLineStartsWithTimeout { actual, .. } => actual.clone(),
-                            _ => session.screen_snapshot(),
-                        };
-                        let outcome = StepFailure::from_error(&error)
-                            .map_or(StepOutcome::Error, StepOutcome::Failed);
-                        (lines, outcome, Some(error))
-                    }
-                };
-                let elapsed = started.expect("report timing should be enabled").elapsed();
-                let mut report = step_report(index, step, location, outcome);
-                report.actions = actions;
-                report.actual = Some(ScreenObservation { terminal, lines });
-                report.elapsed = Some(elapsed);
-                report.screen_diff = screen_diff;
-                steps.push(report);
+        let Some(started) = started else {
+            let ExecutionOutput::Records(records) = output else {
+                unreachable!("legacy records do not have a report timer")
+            };
+            records.push(Record {
+                label: step.label.clone(),
+                screen: result?,
+            });
+            continue;
+        };
 
-                if let Some(error) = error {
-                    output.skip_remaining(scenario, NotRunReason::PreviousStep { index });
-                    return Err(error);
-                }
+        let (lines, outcome, error) = match result {
+            Ok(lines) => (lines, StepOutcome::Passed, None),
+            Err(error) => {
+                let lines = match &error {
+                    Error::ScreenMismatch { actual, .. }
+                    | Error::FrontendLineStartsWithTimeout { actual, .. } => actual.clone(),
+                    _ => session.observe_screen(|screen| {
+                        let lines = screen.snapshot();
+                        layout = Some(screen.layout_from_current_text(&lines));
+                        lines
+                    }),
+                };
+                let outcome =
+                    StepFailure::from_error(&error).map_or(StepOutcome::Error, StepOutcome::Failed);
+                (lines, outcome, Some(error))
             }
+        };
+        let elapsed = started.elapsed();
+        let layout = layout.expect("executed report steps capture the final layout");
+        if let Some(trace) = trace {
+            trace.finish(&lines, &layout, outcome);
+        }
+        let screen_diff = (outcome == StepOutcome::Failed(StepFailure::ScreenMismatch))
+            .then(|| ScreenDiff::between_layout(&step.expect, &lines, &layout));
+        let mut report = step_report(index, step, location, outcome);
+        report.actions = actions;
+        report.actual = Some(ScreenObservation {
+            terminal: TerminalAst {
+                rows: lines.len(),
+                cols: layout.cols(),
+            },
+            lines,
+        });
+        report.elapsed = Some(elapsed);
+        report.screen_diff = screen_diff;
+        report.actual_layout = Some(layout);
+        let ExecutionOutput::Report { steps, .. } = output else {
+            unreachable!("the step has a report timer")
+        };
+        steps.push(report);
+
+        if let Some(error) = error {
+            output.skip_remaining(scenario, NotRunReason::PreviousStep { index });
+            return Err(error);
         }
     }
 
@@ -360,6 +468,7 @@ fn step_report(
         elapsed: None,
         outcome,
         screen_diff: None,
+        actual_layout: None,
     }
 }
 
@@ -368,38 +477,111 @@ fn execute_action(
     action: &ActionAst,
     scenario: &str,
     step: &str,
+    trace: Option<&mut TraceStep<'_>>,
+    capture_layout: bool,
+    layout: &mut Option<ScreenLayout>,
 ) -> Result<()> {
-    match action {
-        ActionAst::Input(input) => write_input(session, input),
+    let (kind, timeout, text) = match action {
+        ActionAst::Input(input) => return write_input(session, input),
         ActionAst::Paste(text) => {
-            session.write_input(format!("\x1b[200~{text}\x1b[201~").as_bytes())
+            return session.write_input(format!("\x1b[200~{text}\x1b[201~").as_bytes());
         }
-        ActionAst::WaitBackendLineStartsWith { text, timeout_ms } => {
-            wait_for_backend_line_starts_with(
-                session,
-                text,
-                Duration::from_millis(*timeout_ms),
-                scenario,
-                step,
-            )
-        }
-        ActionAst::WaitFrontendLineStartsWith { text, timeout_ms } => {
-            wait_for_frontend_line_starts_with(
-                session,
-                text,
-                Duration::from_millis(*timeout_ms),
-                scenario,
-                step,
-            )
-        }
-        ActionAst::Resize(size) => session.resize(size.rows, size.cols),
+        ActionAst::WaitBackendLineStartsWith { text, timeout_ms } => (
+            WaitKind::BackendOutput,
+            Duration::from_millis(*timeout_ms),
+            text,
+        ),
+        ActionAst::WaitFrontendLineStartsWith { text, timeout_ms } => (
+            WaitKind::FrontendScreen,
+            Duration::from_millis(*timeout_ms),
+            text,
+        ),
+        ActionAst::Resize(size) => return session.resize(size.rows, size.cols),
         ActionAst::Scroll { direction, lines } => {
             match direction {
                 ScrollDirection::Up => session.scroll_up(*lines),
                 ScrollDirection::Down => session.scroll_down(*lines),
             }
-            Ok(())
+            return Ok(());
         }
+    };
+
+    let mut wait = Wait::start(trace, kind, timeout);
+    let result = if kind == WaitKind::BackendOutput {
+        wait_for_backend_line_starts_with(session, text, scenario, step, &mut wait)
+    } else {
+        wait_for_frontend_line_starts_with(
+            session,
+            text,
+            scenario,
+            step,
+            &mut wait,
+            capture_layout,
+            layout,
+        )
+    };
+    wait.finish(if result.is_ok() {
+        WaitOutcome::Satisfied
+    } else {
+        WaitOutcome::TimedOut
+    });
+    result
+}
+
+struct Wait<'a, 'step> {
+    trace: Option<&'a mut TraceStep<'step>>,
+    kind: WaitKind,
+    duration: Duration,
+    deadline: Instant,
+}
+
+impl<'a, 'step> Wait<'a, 'step> {
+    fn start(trace: Option<&'a mut TraceStep<'step>>, kind: WaitKind, duration: Duration) -> Self {
+        let deadline = Instant::now() + duration;
+        let mut wait = Self {
+            trace,
+            kind,
+            duration,
+            deadline,
+        };
+        if let Some(trace) = wait.trace.as_mut() {
+            trace.event(TraceEventKind::WaitStarted { kind, duration });
+        }
+        wait
+    }
+
+    fn finish(self, outcome: WaitOutcome) {
+        if let Some(trace) = self.trace {
+            trace.event(TraceEventKind::WaitFinished {
+                kind: self.kind,
+                outcome,
+            });
+        }
+    }
+}
+
+fn settle(session: &Session, duration: Duration, trace: Option<&mut TraceStep<'_>>) {
+    if trace.is_none() {
+        std::thread::sleep(duration);
+        return;
+    }
+    let mut wait = Wait::start(trace, WaitKind::Settle, duration);
+    while let Some(trace) = wait.trace.as_mut() {
+        let now = Instant::now();
+        if now >= wait.deadline {
+            break;
+        }
+        let next = (now + SCREEN_POLL_INTERVAL).min(wait.deadline);
+        session.observe_screen(|screen| trace.sample(screen, None));
+        sleep_until(next);
+    }
+    wait.finish(WaitOutcome::Elapsed);
+}
+
+fn sleep_until(deadline: Instant) {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if !remaining.is_zero() {
+        std::thread::sleep(remaining);
     }
 }
 
@@ -407,24 +589,29 @@ fn verify_screen(
     session: &Session,
     scenario: &str,
     step: &StepAst,
-    report_diff: bool,
-) -> (Result<Vec<String>>, Option<ScreenDiff>) {
-    std::thread::sleep(Duration::from_millis(step.settle_ms));
-
-    let observation = wait_for_screen(
+    capture_layout: bool,
+    layout: &mut Option<ScreenLayout>,
+    mut trace: Option<&mut TraceStep<'_>>,
+) -> Result<Vec<String>> {
+    settle(
         session,
-        &step.expect,
-        Duration::from_millis(step.expect_timeout_ms),
-        report_diff,
+        Duration::from_millis(step.settle_ms),
+        trace.as_deref_mut(),
     );
-    let (actual, screen_diff) = match observation {
-        ExpectationObservation::Text(actual) => (actual, None),
-        ExpectationObservation::MismatchWithLayout(snapshot) => {
-            let diff = ScreenDiff::between(&step.expect, &snapshot);
-            (snapshot.into_lines(), Some(diff))
-        }
-    };
-    let result = if actual == step.expect {
+
+    let mut wait = Wait::start(
+        trace,
+        WaitKind::ScreenExpectation,
+        Duration::from_millis(step.expect_timeout_ms),
+    );
+    let actual = wait_for_screen(session, &step.expect, capture_layout, layout, &mut wait);
+    let matches = actual == step.expect;
+    wait.finish(if matches {
+        WaitOutcome::Satisfied
+    } else {
+        WaitOutcome::TimedOut
+    });
+    if matches {
         Ok(actual)
     } else {
         Err(Error::ScreenMismatch {
@@ -433,53 +620,51 @@ fn verify_screen(
             expected: step.expect.clone(),
             actual,
         })
-    };
-
-    (result, screen_diff)
-}
-
-enum ExpectationObservation {
-    Text(Vec<String>),
-    MismatchWithLayout(ScreenSnapshot),
+    }
 }
 
 fn wait_for_screen(
     session: &Session,
     expected: &[String],
-    timeout: Duration,
-    report_diff: bool,
-) -> ExpectationObservation {
-    let deadline = Instant::now() + timeout;
+    capture_layout: bool,
+    layout: &mut Option<ScreenLayout>,
+    wait: &mut Wait<'_, '_>,
+) -> Vec<String> {
     loop {
+        let mut next = None;
         let observation = session.observe_screen(|screen| {
             let actual = screen.snapshot();
-            if actual == expected {
-                Some(ExpectationObservation::Text(actual))
-            } else if Instant::now() < deadline {
-                None
-            } else if report_diff {
-                Some(ExpectationObservation::MismatchWithLayout(
-                    screen.snapshot_with_layout_from_current_text(actual),
-                ))
+            if actual == expected || Instant::now() >= wait.deadline {
+                if capture_layout {
+                    *layout = Some(screen.layout_from_current_text(&actual));
+                }
+                Some(actual)
             } else {
-                Some(ExpectationObservation::Text(actual))
+                if let Some(trace) = wait.trace.as_mut() {
+                    next = Some(Instant::now() + SCREEN_POLL_INTERVAL);
+                    trace.sample(screen, Some(actual));
+                }
+                None
             }
         });
         if let Some(observation) = observation {
             return observation;
         }
-        std::thread::sleep(SCREEN_POLL_INTERVAL);
+        if let Some(next) = next {
+            sleep_until(next);
+        } else {
+            std::thread::sleep(SCREEN_POLL_INTERVAL);
+        }
     }
 }
 
 fn wait_for_backend_line_starts_with(
     session: &Session,
     expected: &str,
-    timeout: Duration,
     scenario: &str,
     step: &str,
+    wait: &mut Wait<'_, '_>,
 ) -> Result<()> {
-    let deadline = Instant::now() + timeout;
     let expected_bytes = expected.as_bytes();
 
     loop {
@@ -490,44 +675,73 @@ fn wait_for_backend_line_starts_with(
         {
             return Ok(());
         }
-        if Instant::now() >= deadline {
+        if Instant::now() >= wait.deadline {
             let tail = &output[output.len().saturating_sub(OUTPUT_ERROR_TAIL_BYTES)..];
             return Err(Error::BackendLineStartsWithTimeout {
                 scenario: scenario.to_string(),
                 step: step.to_string(),
                 expected: expected.to_string(),
-                timeout_ms: timeout.as_millis() as u64,
+                timeout_ms: wait.duration.as_millis() as u64,
                 actual: String::from_utf8_lossy(tail).into_owned(),
             });
         }
-        std::thread::sleep(OUTPUT_POLL_INTERVAL);
+        if let Some(trace) = wait.trace.as_mut() {
+            let next = Instant::now() + OUTPUT_POLL_INTERVAL;
+            session.observe_screen(|screen| trace.sample(screen, None));
+            sleep_until(next);
+        } else {
+            std::thread::sleep(OUTPUT_POLL_INTERVAL);
+        }
     }
 }
 
 fn wait_for_frontend_line_starts_with(
     session: &Session,
     expected: &str,
-    timeout: Duration,
     scenario: &str,
     step: &str,
+    wait: &mut Wait<'_, '_>,
+    capture_layout: bool,
+    layout: &mut Option<ScreenLayout>,
 ) -> Result<()> {
-    let deadline = Instant::now() + timeout;
-
     loop {
-        let screen = session.screen_snapshot();
-        if screen.iter().any(|line| line.starts_with(expected)) {
-            return Ok(());
+        let mut next = None;
+        let observation = session.observe_screen(|screen| {
+            let lines = screen.snapshot();
+            if lines.iter().any(|line| line.starts_with(expected)) {
+                if let Some(trace) = wait.trace.as_mut() {
+                    trace.sample(screen, Some(lines));
+                }
+                Some(Ok(()))
+            } else if Instant::now() >= wait.deadline {
+                if capture_layout {
+                    *layout = Some(screen.layout_from_current_text(&lines));
+                }
+                Some(Err(lines))
+            } else {
+                if let Some(trace) = wait.trace.as_mut() {
+                    next = Some(Instant::now() + OUTPUT_POLL_INTERVAL);
+                    trace.sample(screen, Some(lines));
+                }
+                None
+            }
+        });
+        match observation {
+            Some(Ok(())) => return Ok(()),
+            Some(Err(lines)) => {
+                return Err(Error::FrontendLineStartsWithTimeout {
+                    scenario: scenario.to_string(),
+                    step: step.to_string(),
+                    expected: expected.to_string(),
+                    timeout_ms: wait.duration.as_millis() as u64,
+                    actual: lines,
+                });
+            }
+            None => match next {
+                Some(next) => sleep_until(next),
+                None => std::thread::sleep(OUTPUT_POLL_INTERVAL),
+            },
         }
-        if Instant::now() >= deadline {
-            return Err(Error::FrontendLineStartsWithTimeout {
-                scenario: scenario.to_string(),
-                step: step.to_string(),
-                expected: expected.to_string(),
-                timeout_ms: timeout.as_millis() as u64,
-                actual: screen,
-            });
-        }
-        std::thread::sleep(OUTPUT_POLL_INTERVAL);
     }
 }
 

@@ -1,10 +1,10 @@
 //! Cell and byte ranges for literal screen differences.
 
-use std::ops::Range;
+use std::{borrow::Cow, ops::Range};
 
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-use crate::screen::{CellSpan, ScreenSnapshot};
+use crate::screen::{CellSpan, ScreenLayout, ScreenSnapshot};
 
 /// Differences between expected text and an observed viewport.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -76,10 +76,32 @@ impl ScreenDiff {
     /// changed range has an empty byte range at the end of its row. An absent row
     /// uses `0..0`.
     pub fn between(expected: &[String], actual: &ScreenSnapshot) -> Self {
+        Self::between_rows(expected, actual.lines(), |row| {
+            actual.row_spans(row).map(Cow::Borrowed)
+        })
+    }
+
+    pub(crate) fn between_layout(
+        expected: &[String],
+        actual: &[String],
+        layout: &ScreenLayout,
+    ) -> Self {
+        Self::between_rows(expected, actual, |row| {
+            layout
+                .row_spans(row)
+                .map(|spans| Cow::Owned(spans.collect()))
+        })
+    }
+
+    fn between_rows<'a>(
+        expected: &[String],
+        actual: &[String],
+        mut spans: impl FnMut(usize) -> Option<Cow<'a, [CellSpan]>>,
+    ) -> Self {
         let mut rows = Vec::new();
-        for row in 0..expected.len().max(actual.rows()) {
+        for row in 0..expected.len().max(actual.len()) {
             let expected_row = expected.get(row).map(String::as_str);
-            let actual_row = actual.lines().get(row).map(String::as_str);
+            let actual_row = actual.get(row).map(String::as_str);
             if expected_row == actual_row {
                 continue;
             }
@@ -89,9 +111,9 @@ impl ScreenDiff {
                 (None, _) => RowDiffKind::Extra,
             };
             let actual_spans = if actual_row.is_some() {
-                actual.row_spans(row)
+                spans(row)
             } else {
-                Some(&[][..])
+                Some(Cow::Borrowed(&[][..]))
             };
             let expected_text = expected_row.unwrap_or_default();
             let coordinates = match (literal_spans(expected_text), actual_spans) {
@@ -99,7 +121,7 @@ impl ScreenDiff {
                     expected_text,
                     actual_row.unwrap_or_default(),
                     &expected_spans,
-                    actual_spans,
+                    &actual_spans,
                 )),
                 (Err(reason), _) => Coordinates::Unavailable(reason),
                 (_, None) => {
