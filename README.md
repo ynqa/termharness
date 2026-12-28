@@ -32,7 +32,7 @@ Install the optional CLI from this checkout and pass it a scenario file or direc
 ```sh
 cargo install --path . --locked --features cli
 termharness run typing.th
-termharness run scenarios/ --filter typing --color never
+termharness run scenarios/ --filter typing --color never --report-dir typing-report
 ```
 
 The runner searches directories recursively for `.th` files, skips symlinked
@@ -49,8 +49,21 @@ The console shows each case and step verdict, source locations, and expected
 and observed rows for screen mismatches. `--color auto` colors verdicts on an
 interactive terminal. Use `always` or `never` to override that behavior.
 Exit status is `0` when every case passes, `1` for a verification failure, and
-`2` for any CLI, load, parse, or execution error, including an empty selection.
+`2` for any CLI, load, parse, execution, or report-save error, including an empty selection.
 An error takes precedence if another case fails verification.
+
+By default, the CLI writes `report.html` and `report.json` to a new
+`termharness-report` directory. Use `--report-dir <dir>` to choose a new
+destination or `--no-report` to skip both files. The CLI checks the destination
+before launching any application and refuses to overwrite an existing directory
+or file. If saving fails after execution, the console still shows the completed
+results and the save error.
+
+Open `report.html` directly in a browser, or copy it by itself. The scenarios,
+steps, screen differences, and retained viewport observations are all available
+offline. Screen-difference coordinates are zero-based and column ranges exclude
+the end column. The separate, versioned `report.json` contains the same results
+for automated processing.
 
 ## Execution reports
 

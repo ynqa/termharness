@@ -12,6 +12,8 @@ use crate::{
 pub mod console;
 pub mod diff;
 #[cfg(feature = "cli")]
+pub mod export;
+#[cfg(feature = "cli")]
 pub mod suite;
 pub mod trace;
 

@@ -42,6 +42,12 @@ pub enum SuiteError {
     },
     #[error("no matching scenario files")]
     NoTargets,
+    #[error("could not save report to {}: {error}", path.display())]
+    Save {
+        path: PathBuf,
+        #[source]
+        error: io::Error,
+    },
 }
 
 /// Counts derived from the recorded results of a suite.

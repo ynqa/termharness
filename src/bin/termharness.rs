@@ -6,7 +6,10 @@ use std::{
 };
 
 use clap::{Parser, Subcommand, ValueEnum};
-use termharness::{report::console, runner};
+use termharness::{
+    report::{console, export::ReportDestination, suite::SuiteReport},
+    runner,
+};
 
 #[derive(Parser)]
 #[command(
@@ -32,6 +35,12 @@ enum Command {
         /// Color the verdicts
         #[arg(long, value_enum, default_value = "auto")]
         color: Color,
+        /// Save report.html and report.json to a new directory (default: termharness-report)
+        #[arg(long, value_name = "DIR", conflicts_with = "no_report")]
+        report_dir: Option<PathBuf>,
+        /// Skip HTML and JSON report files
+        #[arg(long)]
+        no_report: bool,
     },
 }
 
@@ -75,11 +84,22 @@ fn main() -> ExitCode {
             paths,
             filter,
             color,
-        } => run(&paths, filter.as_deref(), color),
+            report_dir,
+            no_report,
+        } => {
+            let directory = (!no_report)
+                .then(|| report_dir.unwrap_or_else(|| PathBuf::from("termharness-report")));
+            run(&paths, filter.as_deref(), color, directory)
+        }
     }
 }
 
-fn run(paths: &[PathBuf], filter: Option<&str>, color: Color) -> ExitCode {
+fn run(
+    paths: &[PathBuf],
+    filter: Option<&str>,
+    color: Color,
+    report_dir: Option<PathBuf>,
+) -> ExitCode {
     let stdout = io::stdout();
     let terminal = stdout.is_terminal();
     let color = match color {
@@ -89,11 +109,29 @@ fn run(paths: &[PathBuf], filter: Option<&str>, color: Color) -> ExitCode {
     };
     let mut output = stdout.lock();
     let mut progress = Ok(());
-    let suite = runner::run(paths, filter, |step| {
-        if terminal && progress.is_ok() {
-            progress = console::write_progress(&mut output, step);
+    let destination = report_dir
+        .as_deref()
+        .map(ReportDestination::prepare)
+        .transpose();
+    let suite = match destination {
+        Err(error) => SuiteReport {
+            errors: vec![error],
+            ..SuiteReport::default()
+        },
+        Ok(destination) => {
+            let mut suite = runner::run(paths, filter, |step| {
+                if terminal && progress.is_ok() {
+                    progress = console::write_progress(&mut output, step);
+                }
+            });
+            if let Some(destination) = destination
+                && let Err(error) = destination.save(&suite)
+            {
+                suite.errors.push(error);
+            }
+            suite
         }
-    });
+    };
     let written = progress
         .and_then(|()| console::write_report(&mut output, &suite, color))
         .and_then(|()| output.flush());

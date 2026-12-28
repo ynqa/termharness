@@ -92,7 +92,7 @@ impl ScreenLayout {
     ///
     /// Returns `None` if the row is absent or its cells cannot be mapped to the text.
     pub fn row_spans(&self, row: usize) -> Option<impl Iterator<Item = CellSpan> + '_> {
-        let mut exceptions = self.rows.get(row)?.as_ref()?.iter().peekable();
+        let mut exceptions = self.row_exceptions(row)?.iter().peekable();
         let mut col = 0;
         let mut byte = 0;
         Some(std::iter::from_fn(move || {
@@ -114,6 +114,10 @@ impl ScreenLayout {
             byte = span.bytes.end;
             Some(span)
         }))
+    }
+
+    pub(crate) fn row_exceptions(&self, row: usize) -> Option<&[CellSpan]> {
+        self.rows.get(row)?.as_deref()
     }
 
     pub(crate) fn owned_bytes(&self) -> usize {

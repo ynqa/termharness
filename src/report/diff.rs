@@ -148,7 +148,7 @@ impl ScreenDiff {
     }
 }
 
-fn literal_spans(text: &str) -> Result<Vec<CellSpan>, CoordinateUnavailable> {
+pub(crate) fn literal_spans(text: &str) -> Result<Vec<CellSpan>, CoordinateUnavailable> {
     use CoordinateUnavailable::*;
 
     let mut spans: Vec<CellSpan> = Vec::new();
