@@ -1,4 +1,5 @@
 use std::{
+    path::Path,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -7,9 +8,15 @@ use portable_pty::CommandBuilder;
 
 use crate::{
     error::{Error, Result},
-    scenario::ast::{ActionAst, InputAst, KeyAst, ScenarioAst, ScrollDirection},
+    report::{
+        ActionReport, Completion, NotRunReason, ScenarioMetadata, ScenarioReport,
+        ScreenObservation, StepFailure, StepOutcome, StepReport,
+    },
+    scenario::ast::{ActionAst, InputAst, KeyAst, ScenarioAst, ScrollDirection, StepAst},
     session::Session,
 };
+
+use self::parser::StepLocation;
 
 pub mod ast;
 pub mod formatter;
@@ -61,83 +68,295 @@ pub fn run_document(document: &str) -> Result<Run> {
 
 /// Execute a parsed scenario and verify every expected screen snapshot.
 pub fn run_ast(scenario: &ScenarioAst) -> Result<Run> {
+    let mut records = Vec::new();
+    execute(scenario, ExecutionOutput::Records(&mut records)).into_legacy_result()?;
+    Ok(Run { records })
+}
+
+/// Parse and execute a scenario document, retaining step results and errors.
+pub fn run_document_report(document: &str) -> ScenarioReport {
+    run_document_report_from_source(document, None)
+}
+
+/// Execute the supplied document and attach its source path to the report.
+///
+/// The path identifies the document. This function reads the document from the supplied string.
+pub fn run_document_report_with_source(
+    document: &str,
+    source_path: impl AsRef<Path>,
+) -> ScenarioReport {
+    run_document_report_from_source(document, Some(source_path.as_ref()))
+}
+
+/// Execute a parsed scenario and report its step results and errors.
+pub fn run_ast_report(scenario: &ScenarioAst) -> ScenarioReport {
+    execute_report(scenario, None, None, Instant::now())
+}
+
+fn run_document_report_from_source(document: &str, source_path: Option<&Path>) -> ScenarioReport {
+    let started = Instant::now();
+    match parser::parse_with_locations(document) {
+        Ok((scenario, locations)) => {
+            execute_report(&scenario, source_path, Some(&locations), started)
+        }
+        Err(error) => ScenarioReport {
+            source_path: source_path.map(Path::to_path_buf),
+            scenario: None,
+            steps: Vec::new(),
+            elapsed: started.elapsed(),
+            completion: Completion {
+                execution: Err(error),
+                cleanup: Ok(()),
+            },
+        },
+    }
+}
+
+fn execute_report(
+    scenario: &ScenarioAst,
+    source_path: Option<&Path>,
+    locations: Option<&[StepLocation]>,
+    started: Instant,
+) -> ScenarioReport {
+    let mut steps = Vec::with_capacity(scenario.steps.len());
+    let completion = execute(
+        scenario,
+        ExecutionOutput::Report {
+            steps: &mut steps,
+            locations,
+        },
+    );
+    ScenarioReport {
+        source_path: source_path.map(Path::to_path_buf),
+        scenario: Some(ScenarioMetadata {
+            name: scenario.name.clone(),
+            command: scenario.command.clone(),
+            args: scenario.args.clone(),
+            env: scenario.env.clone(),
+            terminal: scenario.terminal,
+            cursor: scenario.cursor,
+        }),
+        steps,
+        elapsed: started.elapsed(),
+        completion,
+    }
+}
+
+enum ExecutionOutput<'a> {
+    Records(&'a mut Vec<Record>),
+    Report {
+        steps: &'a mut Vec<StepReport>,
+        locations: Option<&'a [StepLocation]>,
+    },
+}
+
+impl ExecutionOutput<'_> {
+    fn skip_remaining(&mut self, scenario: &ScenarioAst, reason: NotRunReason) {
+        if let Self::Report { steps, locations } = self {
+            let first_skipped = steps.len();
+            steps.extend(scenario.steps.iter().enumerate().skip(first_skipped).map(
+                |(index, step)| {
+                    step_report(
+                        index,
+                        step,
+                        locations.map(|locations| &locations[index]),
+                        StepOutcome::NotRun(reason),
+                    )
+                },
+            ));
+        }
+    }
+}
+
+fn start_session(scenario: &ScenarioAst) -> Result<Session> {
     let command = scenario_command(scenario)?;
-    let mut session = Session::spawn(
+    Session::spawn(
         command,
         scenario.terminal.rows,
         scenario.terminal.cols,
         scenario.cursor.col - 1,
         scenario.cursor.row - 1,
-    )?;
+    )
+}
 
-    let result = run_ast_with_session(scenario, &mut session);
-    let terminate_result = session.terminate();
-
-    match (result, terminate_result) {
-        (Err(err), _) => Err(err),
-        (Ok(_), Err(err)) => Err(err),
-        (Ok(run), Ok(())) => Ok(run),
+fn execute(scenario: &ScenarioAst, mut output: ExecutionOutput<'_>) -> Completion {
+    let mut session = match start_session(scenario) {
+        Ok(session) => session,
+        Err(error) => {
+            output.skip_remaining(scenario, NotRunReason::StartupError);
+            return Completion {
+                execution: Err(error),
+                cleanup: Ok(()),
+            };
+        }
+    };
+    if let ExecutionOutput::Records(records) = &mut output {
+        records.reserve(scenario.steps.len());
+    }
+    let execution = execute_steps(scenario, &mut session, &mut output);
+    Completion {
+        execution,
+        cleanup: session.terminate(),
     }
 }
 
-fn run_ast_with_session(scenario: &ScenarioAst, session: &mut Session) -> Result<Run> {
-    let mut records = Vec::with_capacity(scenario.steps.len());
+fn execute_steps(
+    scenario: &ScenarioAst,
+    session: &mut Session,
+    output: &mut ExecutionOutput<'_>,
+) -> Result<()> {
+    let mut terminal = scenario.terminal;
 
-    for step in &scenario.steps {
-        for action in &step.actions {
-            match action {
-                ActionAst::Input(input) => write_input(session, input)?,
-                ActionAst::Paste(text) => {
-                    session.write_input(format!("\x1b[200~{text}\x1b[201~").as_bytes())?;
+    for (index, step) in scenario.steps.iter().enumerate() {
+        let (started, location) = match output {
+            ExecutionOutput::Records(_) => (None, None),
+            ExecutionOutput::Report { locations, .. } => (
+                Some(Instant::now()),
+                locations.map(|locations| &locations[index]),
+            ),
+        };
+        let mut actions = Vec::new();
+        let result = step
+            .actions
+            .iter()
+            .enumerate()
+            .try_for_each(|(action_index, action)| {
+                let action_started = started.map(|_| Instant::now());
+                let result = execute_action(session, action, &scenario.name, &step.label);
+                if let Some(action_started) = action_started {
+                    actions.push(ActionReport {
+                        index: action_index,
+                        source_line: location.map(|location| location.action_lines[action_index]),
+                        elapsed: action_started.elapsed(),
+                        action: action.clone(),
+                    });
+                    if let (ActionAst::Resize(size), Ok(())) = (action, &result) {
+                        terminal = *size;
+                    }
                 }
-                ActionAst::WaitBackendLineStartsWith { text, timeout_ms } => {
-                    wait_for_backend_line_starts_with(
-                        session,
-                        text,
-                        Duration::from_millis(*timeout_ms),
-                        &scenario.name,
-                        &step.label,
-                    )?
+                result
+            })
+            .and_then(|()| verify_screen(session, &scenario.name, step));
+
+        match output {
+            ExecutionOutput::Records(records) => {
+                let screen = result?;
+                records.push(Record {
+                    label: step.label.clone(),
+                    screen,
+                });
+            }
+            ExecutionOutput::Report { steps, .. } => {
+                let (lines, outcome, error) = match result {
+                    Ok(lines) => (Some(lines), StepOutcome::Passed, None),
+                    Err(error) => {
+                        let lines = match &error {
+                            Error::ScreenMismatch { actual, .. }
+                            | Error::FrontendLineStartsWithTimeout { actual, .. } => {
+                                Some(actual.clone())
+                            }
+                            _ => session.screen_snapshot_if_available(),
+                        };
+                        let outcome = StepFailure::from_error(&error)
+                            .map_or(StepOutcome::Error, StepOutcome::Failed);
+                        (lines, outcome, Some(error))
+                    }
+                };
+                let elapsed = started.expect("report timing should be enabled").elapsed();
+                let mut report = step_report(index, step, location, outcome);
+                report.actions = actions;
+                report.actual = lines.map(|lines| ScreenObservation { terminal, lines });
+                report.elapsed = Some(elapsed);
+                steps.push(report);
+
+                if let Some(error) = error {
+                    output.skip_remaining(scenario, NotRunReason::PreviousStep { index });
+                    return Err(error);
                 }
-                ActionAst::WaitFrontendLineStartsWith { text, timeout_ms } => {
-                    wait_for_frontend_line_starts_with(
-                        session,
-                        text,
-                        Duration::from_millis(*timeout_ms),
-                        &scenario.name,
-                        &step.label,
-                    )?
-                }
-                ActionAst::Resize(size) => session.resize(size.rows, size.cols)?,
-                ActionAst::Scroll { direction, lines } => match direction {
-                    ScrollDirection::Up => session.scroll_up(*lines),
-                    ScrollDirection::Down => session.scroll_down(*lines),
-                },
             }
         }
-        std::thread::sleep(Duration::from_millis(step.settle_ms));
+    }
 
-        let actual = wait_for_screen(
-            session,
-            &step.expect,
-            Duration::from_millis(step.expect_timeout_ms),
-        );
-        if actual != step.expect {
-            return Err(Error::ScreenMismatch {
-                scenario: scenario.name.clone(),
-                step: step.label.clone(),
-                expected: step.expect.clone(),
-                actual,
-            });
+    Ok(())
+}
+
+fn step_report(
+    index: usize,
+    step: &StepAst,
+    location: Option<&StepLocation>,
+    outcome: StepOutcome,
+) -> StepReport {
+    StepReport {
+        index,
+        label: step.label.clone(),
+        source_line: location.map(|location| location.step_line),
+        expect_line: location.map(|location| location.expect_line),
+        actions: Vec::new(),
+        expected: step.expect.clone(),
+        actual: None,
+        elapsed: None,
+        outcome,
+    }
+}
+
+fn execute_action(
+    session: &mut Session,
+    action: &ActionAst,
+    scenario: &str,
+    step: &str,
+) -> Result<()> {
+    match action {
+        ActionAst::Input(input) => write_input(session, input),
+        ActionAst::Paste(text) => {
+            session.write_input(format!("\x1b[200~{text}\x1b[201~").as_bytes())
         }
+        ActionAst::WaitBackendLineStartsWith { text, timeout_ms } => {
+            wait_for_backend_line_starts_with(
+                session,
+                text,
+                Duration::from_millis(*timeout_ms),
+                scenario,
+                step,
+            )
+        }
+        ActionAst::WaitFrontendLineStartsWith { text, timeout_ms } => {
+            wait_for_frontend_line_starts_with(
+                session,
+                text,
+                Duration::from_millis(*timeout_ms),
+                scenario,
+                step,
+            )
+        }
+        ActionAst::Resize(size) => session.resize(size.rows, size.cols),
+        ActionAst::Scroll { direction, lines } => {
+            match direction {
+                ScrollDirection::Up => session.scroll_up(*lines),
+                ScrollDirection::Down => session.scroll_down(*lines),
+            }
+            Ok(())
+        }
+    }
+}
 
-        records.push(Record {
-            label: step.label.clone(),
-            screen: actual,
+fn verify_screen(session: &Session, scenario: &str, step: &StepAst) -> Result<Vec<String>> {
+    std::thread::sleep(Duration::from_millis(step.settle_ms));
+
+    let actual = wait_for_screen(
+        session,
+        &step.expect,
+        Duration::from_millis(step.expect_timeout_ms),
+    );
+    if actual != step.expect {
+        return Err(Error::ScreenMismatch {
+            scenario: scenario.to_string(),
+            step: step.label.clone(),
+            expected: step.expect.clone(),
+            actual,
         });
     }
 
-    Ok(Run { records })
+    Ok(actual)
 }
 
 fn wait_for_screen(session: &Session, expected: &[String], timeout: Duration) -> Vec<String> {

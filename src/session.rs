@@ -177,6 +177,10 @@ impl Session {
             .snapshot()
     }
 
+    pub(crate) fn screen_snapshot_if_available(&self) -> Option<Vec<String>> {
+        self.screen.lock().ok().map(|screen| screen.snapshot())
+    }
+
     /// Return all bytes read from the pseudo terminal so far.
     pub fn output(&self) -> Vec<u8> {
         self.output.lock().expect("failed to lock output").clone()

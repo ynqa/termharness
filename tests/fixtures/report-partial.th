@@ -1,0 +1,33 @@
+Scenario "partial result"
+Command "/bin/sh"
+Arg "-c"
+Arg "printf 'ready'; read line"
+Env TERMHARNESS_REPORT_MODE "fixture"
+Terminal rows 2 cols 8
+Cursor row 1 col 1
+
+
+Step "repeat"
+WaitFrontendLineStartsWith "ready" timeout 2000ms
+Scroll down 1
+Settle 0ms
+Expect timeout 0ms:
+  r00 |ready···|
+  r01 |········|
+
+Step "repeat"
+Resize rows 3 cols 9
+Settle 0ms
+Expect timeout 0ms:
+  r00 |wrong····|
+  r01 |·········|
+  r02 |·········|
+
+Step "repeat"
+Resize rows 4 cols 10
+Settle 0ms
+Expect timeout 0ms:
+  r00 |··········|
+  r01 |··········|
+  r02 |··········|
+  r03 |··········|
