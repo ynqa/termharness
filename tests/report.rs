@@ -242,6 +242,60 @@ fn wait_timeouts_report_the_failed_action_and_the_last_successful_resize() {
 }
 
 #[test]
+fn preserves_the_backend_timeout_and_steps_when_the_reader_panics() {
+    let report = scenario::run_document_report(indoc! {r#"
+        Scenario "reader panic"
+        Command "/bin/sh"
+        Arg "-c"
+        Arg "read line; printf '界'; read line"
+        Terminal rows 1 cols 1
+
+        Step "completed"
+        Settle 0ms
+        Expect timeout 0ms:
+          r00 |·|
+
+        Step "backend timeout"
+        Input enter
+        WaitBackendLineStartsWith "界" timeout 2000ms
+        WaitBackendLineStartsWith "missing" timeout 100ms
+        Settle 0ms
+        Expect timeout 0ms:
+          r00 |·|
+
+        Step "skipped"
+        Settle 0ms
+        Expect timeout 0ms:
+          r00 |·|
+    "#});
+
+    assert!(matches!(
+        report.execution_error(),
+        Some(Error::BackendLineStartsWithTimeout { expected, actual, .. })
+            if expected == "missing" && actual.ends_with('界')
+    ));
+    assert!(matches!(
+        report.cleanup_error(),
+        Some(Error::ReaderThreadPanicked)
+    ));
+    assert_eq!(report.outcome(), ScenarioOutcome::Error);
+    let [passed, failed, skipped] = report.steps.as_slice() else {
+        panic!("expected three steps");
+    };
+    assert_eq!(passed.outcome, StepOutcome::Passed);
+    assert_eq!(
+        failed.outcome,
+        StepOutcome::Failed(StepFailure::BackendWaitTimeout)
+    );
+    assert_eq!(failed.failed_action().unwrap().index, 2);
+    assert!(failed.actual.is_none());
+    assert_eq!(
+        skipped.outcome,
+        StepOutcome::NotRun(NotRunReason::PreviousStep { index: 1 })
+    );
+}
+
+#[test]
 fn reports_parse_errors_with_the_supplied_path() {
     let document = "Scenario \"invalid\"\nCommand \"true\"\nTerminal rows 0 cols 1\n";
     let source = Path::new("invalid.th");
