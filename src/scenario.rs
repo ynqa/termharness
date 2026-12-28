@@ -248,12 +248,14 @@ fn execute_steps(
             }
             ExecutionOutput::Report { steps, .. } => {
                 let (lines, outcome, error) = match result {
-                    Ok(lines) => (lines, StepOutcome::Passed, None),
+                    Ok(lines) => (Some(lines), StepOutcome::Passed, None),
                     Err(error) => {
                         let lines = match &error {
                             Error::ScreenMismatch { actual, .. }
-                            | Error::FrontendLineStartsWithTimeout { actual, .. } => actual.clone(),
-                            _ => session.screen_snapshot(),
+                            | Error::FrontendLineStartsWithTimeout { actual, .. } => {
+                                Some(actual.clone())
+                            }
+                            _ => session.screen_snapshot_if_available(),
                         };
                         let outcome = StepFailure::from_error(&error)
                             .map_or(StepOutcome::Error, StepOutcome::Failed);
@@ -263,7 +265,7 @@ fn execute_steps(
                 let elapsed = started.expect("report timing should be enabled").elapsed();
                 let mut report = step_report(index, step, location, outcome);
                 report.actions = actions;
-                report.actual = Some(ScreenObservation { terminal, lines });
+                report.actual = lines.map(|lines| ScreenObservation { terminal, lines });
                 report.elapsed = Some(elapsed);
                 steps.push(report);
 

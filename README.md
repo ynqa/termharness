@@ -42,10 +42,14 @@ let report = scenario::run_document_report_with_source(
 assert_eq!(report.outcome(), ScenarioOutcome::Passed, "{report:#?}");
 ```
 
-Each executed step includes its expected screen, captured viewport, terminal
-dimensions, and attempted actions. Document locations use one-based line
-numbers. Step and action indexes start at zero. A failed assertion or action
-stops the scenario and marks the later steps as skipped. Use
+Each executed step includes its expected screen and attempted actions.
+`StepReport::actual` holds the captured viewport and its dimensions. It is
+`None` if the step did not run or the screen was unavailable after an action
+failed. Use `StepReport::outcome` to distinguish these cases.
+
+Document locations use one-based line numbers. Step and action indexes
+start at zero. A failed assertion or action stops the scenario and marks
+the later steps as skipped. Use
 `execution_error()` and `cleanup_error()` to inspect the original errors.
 Screen expectations compare viewport text.
 

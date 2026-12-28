@@ -77,7 +77,7 @@ pub struct StepReport {
     pub actions: Vec<ActionReport>,
     /// The full viewport expected by the step.
     pub expected: Vec<String>,
-    /// The viewport captured for an executed step.
+    /// The captured viewport, or `None` if the step did not run or the screen was unavailable.
     pub actual: Option<ScreenObservation>,
     /// Time spent on actions, settling, and screen comparison. Present for executed steps.
     pub elapsed: Option<Duration>,
