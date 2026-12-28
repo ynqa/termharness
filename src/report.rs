@@ -7,7 +7,11 @@ use crate::{
     scenario::ast::{ActionAst, CursorAst, TerminalAst},
 };
 
+#[cfg(feature = "cli")]
+pub mod console;
 pub mod diff;
+#[cfg(feature = "cli")]
+pub mod suite;
 
 /// The result of executing a scenario, with a result for each declared step.
 #[derive(Debug)]
