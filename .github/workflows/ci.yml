@@ -1,0 +1,71 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  checks:
+    name: Checks on ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            locale: C.UTF-8
+          - os: macos-latest
+            locale: en_US.UTF-8
+    env:
+      LANG: ${{ matrix.locale }}
+      LC_ALL: ${{ matrix.locale }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Set up tools
+        run: |
+          rustup default stable
+          rustup component add rustfmt clippy
+          rustc -Vv
+          cargo -V
+      - name: Install zsh on Linux
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y zsh
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+      - name: Check the library
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: |
+          cargo build --locked --no-default-features --lib
+          cargo test --locked --no-default-features
+          cargo clippy --locked --no-default-features --all-targets -- -D warnings
+          cargo doc --locked --no-default-features --no-deps
+      - name: Check the CLI
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: |
+          cargo build --locked --features cli
+          cargo test --locked --features cli
+          cargo clippy --locked --features cli --all-targets -- -D warnings
+          cargo doc --locked --features cli --no-deps
+      - name: Run CLI acceptance
+        id: acceptance
+        run: python3 tests/acceptance/cli.py target/debug/termharness target/acceptance
+      - name: Upload the example reports
+        if: ${{ !cancelled() && steps.acceptance.outcome != 'skipped' }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: termharness-reports-${{ matrix.os }}
+          path: |
+            target/acceptance/reports/pass/
+            target/acceptance/reports/fail/
+            target/acceptance/logs/
+          if-no-files-found: error
