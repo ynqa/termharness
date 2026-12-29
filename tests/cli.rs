@@ -228,9 +228,10 @@ fn reports_load_parse_and_launch_errors_and_continues_to_later_sources() {
 #[test]
 fn passes_arguments_directly_and_keeps_the_invocation_directory() {
     let workspace = Workspace::new();
-    symlink("/bin/echo", workspace.0.join("fixture")).unwrap();
+    // Some implementations of echo require the invoked basename to stay "echo".
+    symlink("/bin/echo", workspace.0.join("echo")).unwrap();
     let document = READY
-        .replace("/bin/echo", "./fixture")
+        .replace("/bin/echo", "./echo")
         .replace("Arg \"ready\"", "Arg \"ready;$x\"")
         .replace("ready···", "ready;$x");
     workspace.write("cases/explicit.scenario", &document);

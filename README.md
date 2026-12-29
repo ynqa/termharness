@@ -25,47 +25,128 @@ Expect:
   r01 |hello···|
 ```
 
+## Run your first scenarios
+
+Use a current stable Rust toolchain with Cargo. The CLI and the examples are
+tested on macOS and Linux. Windows is unverified.
+
+1. From the repository root, install the CLI into a temporary prefix.
+
+   ```sh
+   install_root=$(mktemp -d)
+   cargo install --path . --locked --features cli --root "$install_root"
+   export PATH="$install_root/bin:$PATH"
+   termharness --version
+   ```
+
+2. Run the passing scenario from the repository root.
+
+   ```sh
+   termharness run examples/testing/pass.th --color never
+   ```
+
+   The [scenario](examples/testing/pass.th) starts a small program, waits for
+   `ready`, and presses Enter. The program prints `Hi Ada`. Both steps show
+   `PASS`, and the command exits with status 0. Open
+   `termharness-report/report.html` in a browser and select **Show the greeting**
+   to see the captured screen.
+
+3. Run the [intentional failure](examples/testing/fail.th) using a new report
+   directory.
+
+   ```sh
+   termharness run examples/testing/fail.th --color never --report-dir target/greeting-failure
+   ```
+
+   The first step passes. The second expects `Hi Lin` and sees `Hi Ada`, so it
+   fails. The third shows `NOT RUN`, and the command exits with status 1.
+   Open `target/greeting-failure/report.html` and select the failed step to
+   compare the expected and actual screens. The changed cells are
+   `r01 c03..06`. Row and column coordinates start at zero, and a column range
+   excludes its end. Use **Next frame** and **Previous frame** to inspect
+   retained observations, and **Result** to return to the diff.
+
+You can copy `report.html` by itself and open it offline in a browser with
+JavaScript enabled. The report includes the data and code it needs to display
+the saved run. `report.json` contains the same versioned results for automated
+processing. See [how CI retains the reports](CONTRIBUTING.md#ci-reports).
+
 ## Command-line runner
 
-Install the optional CLI from this checkout and pass it a scenario file or directory.
+Pass one or more files or directories to `termharness run`. The runner searches
+directories recursively for `.th` files, skips symlinked directories, and runs
+matching paths sequentially in sorted order. An explicitly named file can have
+any extension. Each canonical file path runs once. `--filter` matches a
+case-sensitive substring of the source path.
 
 ```sh
-cargo install --path . --locked --features cli
-termharness run typing.th
-termharness run scenarios/ --filter typing --color never --report-dir typing-report
+termharness run examples/testing --filter pass.th --no-report
 ```
 
-The runner searches directories recursively for `.th` files, skips symlinked
-directories, and runs matching paths sequentially in sorted order. An explicitly
-named file can use any extension. Each canonical file path runs once.
-`--filter` matches a case-sensitive substring of the source path.
+`Command` names the executable and each `Arg` supplies one literal argument.
+The child inherits the working directory where you invoked `termharness`.
+To test your own app, build it separately and put the path to the built
+executable in the scenario. For example, a Rust app called `my-app` built
+with `cargo build --bin my-app` can use these declarations when you invoke
+`termharness` from the app's project root.
 
-The CLI launches the program named by `Command` with its `Arg` values and uses
-the working directory from which you ran `termharness`. Shell or Cargo commands
-run only when explicitly requested by the scenario. Use an executable name on
-`PATH` or a path to a built executable.
+```text
+Scenario "Start my app"
+Command "./target/debug/my-app"
+Arg "--plain"
+```
 
-The console shows each case and step verdict, source locations, and expected
-and observed rows for screen mismatches. `--color auto` colors verdicts on an
+Follow the declarations with the terminal dimensions and steps from the
+[scenario syntax](#syntax), using arguments and expectations for your app.
+The CLI starts the executable directly. Shell evaluation requires an explicit
+shell command, such as `Command "/bin/sh"` in the tutorial. Cargo builds are
+separate commands. In a Rust integration test, the library can resolve
+`Command "CARGO_BIN_EXE_my-app"` to Cargo's test executable.
+
+The console shows case and step verdicts, source locations, expected and
+observed rows, and changed cells. `--color auto` colors verdicts on an
 interactive terminal. Use `always` or `never` to override that behavior.
-Exit status is `0` when every case passes, `1` for a verification failure, and
-`2` for any CLI, load, parse, execution, or report-save error, including an empty selection.
-An error takes precedence if another case fails verification.
 
-By default, the CLI writes `report.html` and `report.json` to a new
+| Exit status | Meaning |
+| --- | --- |
+| `0` | Every case passed. |
+| `1` | At least one screen expectation or wait condition failed. |
+| `2` | A CLI, discovery, load, parse, execution, or report-save error occurred. An error takes precedence over a failed verification. |
+
+A failed step marks the later steps in that case `NOT RUN`. The runner
+continues with the remaining cases. An empty selection is an error.
+
+Screen expectations compare viewport text exactly, including spaces and
+combining characters. Colors, styling, and cursor position are outside the
+comparison. Some strings, including emoji with skin tone modifiers, can make
+cell coordinates unavailable. The report identifies those rows and still
+compares their text.
+
+The history records observed viewport changes and the actions and waits that
+the runner attempted. The runner samples while waiting, so short-lived
+redraws can fall between observations. A history limit can also discard
+older intermediate frames. The report gives the number it discarded.
+Use an application-specific signal when a test needs to check that the app
+is idle.
+
+### Report files
+
+By default the CLI writes `report.html` and `report.json` to a new
 `termharness-report` directory. Use `--report-dir <dir>` to choose a new
-destination or `--no-report` to skip both files. The CLI checks the destination
-before launching any application and refuses to overwrite an existing directory
-or file. If saving fails after execution, the console still shows the completed
-results and the save error.
+destination or `--no-report` to skip both files. The CLI refuses an existing
+destination before it launches an app. Choose a fresh path for each saved run.
 
-Open `report.html` directly in a browser, or copy it by itself. The scenarios,
-steps, screen differences, and retained viewport observations are all available
-offline. Screen-difference coordinates are zero-based and column ranges exclude
-the end column. The separate, versioned `report.json` contains the same results
-for automated processing.
+The destination filesystem must support hard links. The CLI uses them to
+publish each completed file without replacing an existing file. An error
+during publication can leave a complete individual file in the directory.
+If saving fails after the run, the CLI still prints the case and step
+results, reports the save error, and exits with status 2.
 
 ## Execution reports
+
+The default Cargo build provides the Rust library. Enable the optional `cli`
+feature to build the executable and include its argument parsing and report
+export dependencies.
 
 Use `scenario::run_document_report` to keep step results when a scenario fails.
 Use `scenario::run_document_report_with_source` to attach a source path to

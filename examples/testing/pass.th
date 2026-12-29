@@ -1,0 +1,21 @@
+Scenario "Greet Ada"
+Command "/bin/sh"
+Arg "examples/testing/greet.sh"
+Arg "Ada"
+Terminal rows 2 cols 8
+Cursor row 1 col 1
+
+Step "Show readiness"
+WaitFrontendLineStartsWith "ready" timeout 2000ms
+Settle 0ms
+Expect timeout 0ms:
+  r00 |ready···|
+  r01 |········|
+
+Step "Show the greeting"
+Input enter
+WaitFrontendLineStartsWith "Hi " timeout 2000ms
+Settle 0ms
+Expect:
+  r00 |ready···|
+  r01 |Hi Ada··|
