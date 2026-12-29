@@ -1,0 +1,43 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<title>Termharness report</title>
+<style><!--REPORT_STYLE--></style>
+</head>
+<body>
+<header>
+  <div class="masthead">
+    <h1>Termharness report</h1>
+    <div id="summary"></div>
+  </div>
+  <label class="whitespace"><input id="whitespace" type="checkbox"> Show whitespace</label>
+</header>
+<div id="suite-diagnostics" class="suite-diagnostics" hidden></div>
+<main>
+  <section class="navigation" aria-labelledby="cases-heading">
+    <h2 id="cases-heading">Scenarios</h2>
+    <label class="filter">Status
+      <select id="status-filter">
+        <option value="all">All statuses</option>
+        <option value="pass">PASS</option>
+        <option value="fail">FAIL</option>
+        <option value="error">ERROR</option>
+        <option value="not_run">NOT RUN</option>
+      </select>
+    </label>
+    <div id="case-list" class="choices"></div>
+  </section>
+  <section class="navigation" aria-labelledby="steps-heading">
+    <h2 id="steps-heading">Steps</h2>
+    <div id="step-list" class="choices"></div>
+  </section>
+  <section id="details" class="details" aria-label="Step details"></section>
+</main>
+<noscript>This report needs JavaScript to display the saved results.</noscript>
+<script id="report-data" type="application/json"><!--REPORT_DATA--></script>
+<script><!--REPORT_SCRIPT--></script>
+</body>
+</html>

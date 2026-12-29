@@ -10,7 +10,11 @@ use std::{
 };
 
 use indoc::indoc;
-use termharness::{report::ScenarioOutcome, runner};
+use serde_json::Value;
+use termharness::{
+    report::{ReportOptions, ScenarioOutcome, export::ReportDestination, trace::TraceOptions},
+    runner,
+};
 
 const READY: &str = indoc! {r#"
     Scenario "readiness"
@@ -69,7 +73,14 @@ impl Workspace {
     }
 
     fn run(&self, args: &[&str], code: i32) -> String {
-        check_output(self.command().args(args).output().unwrap(), code)
+        check_output(
+            self.command()
+                .args(args)
+                .arg("--no-report")
+                .output()
+                .unwrap(),
+            code,
+        )
     }
 }
 
@@ -152,7 +163,14 @@ fn reports_load_parse_and_launch_errors_and_continues_to_later_sources() {
         READY.replace("/bin/echo", "./missing-program"),
     );
     workspace.write("case-z-pass.th", READY);
-    let output = workspace.run(&["run", ".", "case-e-missing.th"], 2);
+    let output = check_output(
+        workspace
+            .command()
+            .args(["run", ".", "case-e-missing.th"])
+            .output()
+            .unwrap(),
+        2,
+    );
     assert!(output.contains("FAIL readiness (./case-a-fail.th)"));
     assert!(output.contains("ERROR ./case-b-utf8.th: could not load scenario"));
     assert!(output.contains("ERROR ./case-c-parse.th"));
@@ -166,6 +184,45 @@ fn reports_load_parse_and_launch_errors_and_continues_to_later_sources() {
     assert!(output.contains("PASS readiness (./case-z-pass.th)"));
     assert!(output.contains("Cases: 1 passed, 1 failed, 4 errors"));
     assert!(output.contains("Steps: 2 passed, 1 failed, 0 errors, 2 not run"));
+
+    let report = report_at(&workspace.0.join("termharness-report"));
+    assert_eq!(report["schema_version"], 1);
+    assert_eq!(report["status"], "error");
+    assert_eq!(report["exit_code"], 2);
+    let cases = report["cases"].as_array().unwrap();
+    assert_eq!(
+        cases
+            .iter()
+            .map(|case| case["status"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["fail", "error", "error", "error", "pass", "error"],
+    );
+    assert_eq!(
+        cases
+            .iter()
+            .map(|case| case["diagnostics"][0]["phase"].as_str())
+            .collect::<Vec<_>>(),
+        [
+            Some("execution"),
+            Some("load"),
+            Some("parse"),
+            Some("startup"),
+            None,
+            Some("load")
+        ],
+    );
+    assert_eq!(cases[0]["steps"][2]["not_run"]["reason"], "previous_step");
+    assert_eq!(cases[2]["diagnostics"][0]["line"], 2);
+    assert_eq!(cases[3]["steps"][0]["not_run"]["reason"], "startup_error");
+    assert_eq!(
+        report["counts"]["cases"],
+        serde_json::json!({"passed": 1, "failed": 1, "errors": 4})
+    );
+    assert_eq!(
+        report["counts"]["steps"],
+        serde_json::json!({"passed": 2, "failed": 1, "errors": 0})
+    );
+    assert_eq!(report["counts"]["steps_not_run"], 2);
 }
 
 #[test]
@@ -300,4 +357,186 @@ fn suite_progress_only_covers_steps_that_begin_execution() {
         Path::new("passed.th").file_name()
     );
     assert_eq!(suite.exit_code(), 2);
+}
+
+fn report_at(directory: &Path) -> Value {
+    let json = fs::read(directory.join("report.json")).unwrap();
+    let report: Value = serde_json::from_slice(&json).unwrap();
+    let html = fs::read_to_string(directory.join("report.html")).unwrap();
+    let embedded = html
+        .split_once(r#"<script id="report-data" type="application/json">"#)
+        .unwrap()
+        .1
+        .split_once("</script>")
+        .unwrap()
+        .0;
+    assert_eq!(report, serde_json::from_str::<Value>(embedded).unwrap());
+    report
+}
+
+#[test]
+fn report_destination_is_checked_before_launch_and_can_be_disabled() {
+    let workspace = Workspace::new();
+    let ready = READY.replace(
+        "Command \"/bin/echo\"\nArg \"ready\"",
+        "Command \"/bin/sh\"\nArg \"-c\"\nArg \"touch launched; printf 'ready\\n'; read unused\"",
+    );
+    workspace.write("pass.th", ready);
+    workspace.write("termharness-report/report.html", "keep this");
+    symlink("absent", workspace.0.join("dangling")).unwrap();
+
+    for args in [
+        &["run", "pass.th"][..],
+        &[
+            "run",
+            "pass.th",
+            "--report-dir",
+            "missing/../termharness-report",
+        ][..],
+        &["run", "pass.th", "--report-dir", "dangling/"][..],
+        &[
+            "run",
+            "pass.th",
+            "--report-dir",
+            "termharness-report/report.html/child",
+        ][..],
+    ] {
+        let output = check_output(workspace.command().args(args).output().unwrap(), 2);
+        assert!(output.contains("ERROR could not save report"));
+        assert!(output.contains("Cases: 0 passed, 0 failed, 0 errors"));
+        assert!(!workspace.0.join("launched").exists());
+    }
+    assert_eq!(
+        fs::read_to_string(workspace.0.join("termharness-report/report.html")).unwrap(),
+        "keep this"
+    );
+
+    let output = workspace.run(&["run", "pass.th"], 0);
+    assert!(output.contains("Cases: 1 passed"));
+    assert!(workspace.0.join("launched").is_file());
+    assert!(!workspace.0.join("termharness-report/report.json").exists());
+
+    let output = check_output(
+        workspace
+            .command()
+            .args(["run", "pass.th", "--report-dir", "nested/custom"])
+            .output()
+            .unwrap(),
+        0,
+    );
+    assert!(output.contains("Cases: 1 passed"));
+    assert_eq!(
+        report_at(&workspace.0.join("nested/custom"))["status"],
+        "pass"
+    );
+
+    let conflict = workspace
+        .command()
+        .args(["run", "pass.th", "--no-report", "--report-dir", "another"])
+        .output()
+        .unwrap();
+    assert_eq!(conflict.status.code(), Some(2));
+    assert!(!workspace.0.join("another").exists());
+}
+
+#[test]
+fn save_conflict_keeps_completed_results_and_existing_files() {
+    let workspace = Workspace::new();
+    let ready = READY.replace(
+        "Command \"/bin/echo\"\nArg \"ready\"",
+        "Command \"/bin/sh\"\nArg \"-c\"\nArg \"mkdir report; printf existing > report/report.json; printf 'ready\\n'; read unused\"",
+    );
+    workspace.write("pass.th", ready);
+    let output = check_output(
+        workspace
+            .command()
+            .args(["run", "pass.th", "--report-dir", "report"])
+            .output()
+            .unwrap(),
+        2,
+    );
+    assert!(output.contains("PASS readiness (pass.th)"));
+    assert!(output.contains("ERROR could not save report to report"));
+    assert!(output.contains("Cases: 1 passed, 0 failed, 0 errors"));
+    assert!(output.contains("Suite errors: 1"));
+    assert_eq!(
+        fs::read_to_string(workspace.0.join("report/report.json")).unwrap(),
+        "existing"
+    );
+    assert!(!workspace.0.join("report/report.html").exists());
+    assert!(!fs::read_dir(&workspace.0).unwrap().flatten().any(|entry| {
+        entry
+            .file_name()
+            .to_string_lossy()
+            .starts_with(".termharness-")
+    }));
+}
+
+#[test]
+fn wait_timeout_has_no_screen_diff_and_history_can_be_empty_or_omitted() {
+    let workspace = Workspace::new();
+    let timeout = READY.replace(
+        "Settle 0ms",
+        r#"WaitFrontendLineStartsWith "missing" timeout 0ms
+Settle 0ms"#,
+    );
+    workspace.write("timeout.th", format!("{timeout}{MISMATCHING_STEP}"));
+
+    let path = workspace.0.join("timeout.th");
+    for (name, trace) in [
+        ("no-trace", None),
+        (
+            "limited",
+            Some(TraceOptions {
+                max_intermediate_frames: 0,
+                max_history_bytes: 0,
+            }),
+        ),
+    ] {
+        let suite = runner::run_with_options(
+            std::slice::from_ref(&path),
+            None,
+            ReportOptions { trace },
+            |_| {},
+        );
+        let target = workspace.0.join(name);
+        ReportDestination::prepare(&target)
+            .unwrap()
+            .save(&suite)
+            .unwrap();
+        let report = report_at(&target);
+        let case = &report["cases"][0];
+        let step = &case["steps"][0];
+        assert_eq!(case["status"], "fail");
+        assert_eq!(step["failure"], "frontend_wait_timeout");
+        assert_eq!(step["failed_action_index"], 1);
+        assert!(step.get("differences").is_none());
+        assert_eq!(step["expected"], step["actual"]);
+        assert_eq!(case["steps"][1]["status"], "not_run");
+        assert!(case["steps"][1]["elapsed_ms"].is_null());
+        let events = step["events"].as_array().unwrap();
+        if trace.is_some() {
+            assert_eq!(case["trace"]["intermediate_frames"], 0);
+            assert!(case["trace"]["dropped_frames"].as_u64().unwrap() > 0);
+            assert!(
+                events
+                    .iter()
+                    .any(|event| event["kind"] == "result_observed")
+            );
+            assert!(
+                !events
+                    .iter()
+                    .any(|event| event["kind"] == "screen_observed")
+            );
+            assert!(
+                events
+                    .windows(2)
+                    .all(|events| events[0]["sequence"].as_u64().unwrap()
+                        < events[1]["sequence"].as_u64().unwrap())
+            );
+        } else {
+            assert!(case["trace"].is_null());
+            assert!(events.is_empty());
+        }
+    }
 }
