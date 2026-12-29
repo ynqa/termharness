@@ -387,6 +387,12 @@ fn report_destination_is_checked_before_launch_and_can_be_disabled() {
 
     for args in [
         &["run", "pass.th"][..],
+        &[
+            "run",
+            "pass.th",
+            "--report-dir",
+            "missing/../termharness-report",
+        ][..],
         &["run", "pass.th", "--report-dir", "dangling/"][..],
         &[
             "run",

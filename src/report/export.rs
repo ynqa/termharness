@@ -25,6 +25,12 @@ impl ReportDestination {
     pub fn prepare(path: &Path) -> Result<Self, SuiteError> {
         let path = path.components().as_path();
         let prepare = || {
+            let parent = path
+                .parent()
+                .filter(|parent| !parent.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."));
+            // Creating a missing component can make `missing/../report` resolve.
+            fs::create_dir_all(parent)?;
             match path.symlink_metadata() {
                 Ok(_) => {
                     return Err(io::Error::new(
@@ -35,11 +41,6 @@ impl ReportDestination {
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {}
                 Err(error) => return Err(error),
             }
-            let parent = path
-                .parent()
-                .filter(|parent| !parent.as_os_str().is_empty())
-                .unwrap_or_else(|| Path::new("."));
-            fs::create_dir_all(parent)?;
             let staging = tempfile::Builder::new()
                 .prefix(".termharness-")
                 .tempdir_in(parent)?;

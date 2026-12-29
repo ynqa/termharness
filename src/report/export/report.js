@@ -182,6 +182,7 @@ function renderDetail(restoreFocus) {
   }
 
   const frames = step.events.filter(event => event.kind === "screen_observed" || event.kind === "result_observed");
+  const active = frames[frameIndex];
   if (entry.trace) {
     const bar = add(detail, "div", undefined, "history-toolbar");
     const selectFrame = (label, index, disabled) => {
@@ -198,7 +199,6 @@ function renderDetail(restoreFocus) {
     result.setAttribute("aria-pressed", frameIndex === -1);
     const previous = selectFrame("Previous frame", frameIndex - 1, frameIndex <= 0);
     const next = selectFrame("Next frame", frameIndex + 1, frameIndex + 1 >= frames.length);
-    const active = frames[frameIndex];
     add(bar, "span", active ? "Frame " + (frameIndex + 1) + " of " + frames.length :
       (frames.length ? frames.length + " recorded frame" + (frames.length === 1 ? "" : "s") :
         "No viewport observations."), "muted").setAttribute("role", "status");
@@ -210,12 +210,9 @@ function renderDetail(restoreFocus) {
       add(detail, "p", dropped + " earlier observation" + (dropped === 1 ? "" : "s") +
         " omitted from this scenario.", "muted");
     }
-    if (active) {
-      renderHistory(detail, step, active, entry.trace);
-      return;
-    }
   }
-  renderResult(detail, step);
+  if (!active) renderResult(detail, step);
+  if (entry.trace && step.events.length) renderHistory(detail, step, active, entry.trace);
 }
 
 function describeAction({ operation }) {
@@ -389,8 +386,10 @@ function renderHistory(detail, step, active, trace) {
   add(section, "p", "Sampled during waits (" + trace.wait_sample_interval_ms +
     " ms for output waits, " + trace.screen_sample_interval_ms +
     " ms for settling and verification). A viewport may change between observations.", "muted");
-  const screen = active.screen || step.actual;
-  if (screen) renderScreen(section, "Observed", screen);
+  if (active) {
+    const screen = active.screen || step.actual;
+    if (screen) renderScreen(section, "Observed", screen);
+  }
   const timeline = add(section, "ol", undefined, "timeline");
   let selected;
   for (const event of step.events) {
